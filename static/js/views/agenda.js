@@ -98,10 +98,6 @@ function startOfWeek(date) {
     return addDays(d, -shift);
 }
 
-function sameDay(a, b) {
-    return toIsoDate(a) === toIsoDate(b);
-}
-
 function rangeLabel() {
     if (view === 'dia') return capitalize(LONG_DATE.format(cursor));
     if (view === 'mes') return capitalize(MONTH.format(cursor));
@@ -727,10 +723,6 @@ function buildFormModal() {
     form.addEventListener('input', (e) => clearError(e.target.name));
     wireClientAutocomplete(form);
     wirePlateAutofill(form);
-}
-
-export function openAgendamentoModal(ag = null) {
-    openForm(ag ? fromAgendamento(ag) : null);
 }
 
 function openForm(item = null, defaults = {}) {

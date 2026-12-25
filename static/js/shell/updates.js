@@ -141,7 +141,3 @@ async function applyUpdate() {
     }
 }
 
-export function isUpdatesModalOpen() {
-    return Boolean(modal && modal.isOpen());
-}
-

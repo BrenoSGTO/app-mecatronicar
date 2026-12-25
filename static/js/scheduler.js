@@ -94,10 +94,6 @@ export function stop(name) {
     tasks.delete(name);
 }
 
-export function isPaused() {
-    return paused;
-}
-
 if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
         paused = document.hidden;

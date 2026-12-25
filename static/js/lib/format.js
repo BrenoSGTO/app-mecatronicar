@@ -46,21 +46,9 @@ export function parseDecimal(raw, decimals = 2) {
     return Math.round(n * factor) / factor;
 }
 
-/** Número para campo de valor editável: 12.5 → "12,50". Texto passa direto. */
-export function moneyInputValue(value) {
-    if (value === null || value === undefined || value === '') return '';
-    if (typeof value === 'number') return value.toFixed(2).replace('.', ',');
-    return String(value);
-}
-
 export function formatDecimal(value, decimals = 2) {
     const n = parseFloat(value) || 0;
     return n.toLocaleString('pt-BR', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
-}
-
-export function formatInt(value) {
-    const n = parseInt(value, 10);
-    return Number.isFinite(n) ? n.toLocaleString('pt-BR') : '0';
 }
 
 /** "109622" → "109.622 km" */
@@ -123,22 +111,6 @@ export function parseDateTime(value) {
     if (m) return new Date(+m[3], +m[2] - 1, +m[1], 8, 0, 0);
     const d = new Date(s);
     return Number.isNaN(d.getTime()) ? null : d;
-}
-
-/** Tempo no pátio: "Recém chegado", "35 min", "3h 10m", "2 dias". */
-export function formatTimeInYard(value) {
-    const start = parseDateTime(value);
-    if (!start) return value ? String(value) : 'Recém chegado';
-    const minutes = Math.floor(Math.max(0, Date.now() - start.getTime()) / 60000);
-    if (minutes < 15) return 'Recém chegado';
-    if (minutes < 60) return `${minutes} min no pátio`;
-    const hours = Math.floor(minutes / 60);
-    if (hours < 24) {
-        const rem = minutes % 60;
-        return rem > 0 ? `${hours}h ${rem}min no pátio` : `${hours}h no pátio`;
-    }
-    const days = Math.floor(hours / 24);
-    return days === 1 ? '1 dia no pátio' : `${days} dias no pátio`;
 }
 
 /** "Entregue hoje às 14:30" / "ontem" / data. */

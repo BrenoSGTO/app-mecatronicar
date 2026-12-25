@@ -82,10 +82,6 @@ function clampZoom(value) {
     return Math.max(50, Math.min(150, Math.round(n / 5) * 5));
 }
 
-export function getZoom() {
-    return zoom;
-}
-
 export function applyZoom(value, { save = false, announce = false } = {}) {
     zoom = clampZoom(value);
     document.documentElement.style.setProperty('--ui-zoom', String(zoom / 100));
