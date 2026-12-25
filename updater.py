@@ -5,14 +5,13 @@ Permite que qualquer pessoa (mesmo sem conhecimento técnico) atualize o sistema
 Preserva as configurações do usuário (config.json) e o banco de dados local (oficina_cache.db).
 """
 import os
-import sys
 import json
 import urllib.request
 import zipfile
-import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 # v3.0.0: Início, Histórico e Painel de TV (Agenda/Fiscal/Analytics atrás de "modulos_em_teste").
 CURRENT_VERSION = "3.0.0"
@@ -167,7 +166,6 @@ def apply_update_process(download_url, base_dir, progress_callback=None):
 
     # Criar script batch temporário para fechar o processo atual, copiar os arquivos preservando config e reabrir
     batch_script_path = os.path.join(temp_dir, "executar_atualizacao.bat")
-    current_pid = os.getpid()
 
     # Preservar arquivos de usuário: config.json, oficina_cache.db, planilhas_exemplo
     script_content = f"""@echo off
@@ -212,6 +210,5 @@ exit
         time.sleep(1.0)
         os._exit(0)
 
-    import time
     threading.Thread(target=_exit, daemon=True).start()
     return True

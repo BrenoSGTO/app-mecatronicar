@@ -8,6 +8,7 @@ Testes unitários e de integração para o Checkpoint [CP-01] (Issue #1)
 """
 
 import os
+import shutil
 import tempfile
 import sqlite3
 import unittest
@@ -30,7 +31,8 @@ class TestCP01Database(unittest.TestCase):
             expected_patio = [
                 "id", "file_path", "plate", "plate_clean", "status",
                 "mechanic_name", "third_party_name", "third_party_doc",
-                "updated_at", "notes"
+                "updated_at", "notes",
+                "client_name", "car_model", "car_color", "third_party_phone"
             ]
             self.assertEqual(patio_cols, expected_patio, f"Colunas de patio_status incorretas: {patio_cols}")
 
@@ -236,11 +238,15 @@ class TestCP01Database(unittest.TestCase):
 
     def test_existing_database_preservation(self):
         """
-        Garante que a base oficial oficina_cache.db mantém suas 4 planilhas indexadas intactas.
+        Garante que init_db sobre uma base já povoada mantém as planilhas indexadas.
         """
-        official_db = cache.get_db_path()
-        self.assertTrue(os.path.exists(official_db), "oficina_cache.db deve existir na raiz")
+        tmp_dir = tempfile.mkdtemp(prefix="mecatronicar_cp01_")
+        self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+        official_db = os.path.join(tmp_dir, "oficina_cache.db")
+        samples = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "planilhas_exemplo")
+        cache.scan_and_index_folder(samples, official_db, full_parse=False)
 
+        cache._initialized.clear()  # força o DDL a rodar de novo, como ao reabrir o app
         cache.init_db(official_db)
         stats = cache.get_stats(official_db)
         self.assertGreaterEqual(stats["total_files"], 4, f"Deveriam existir pelo menos 4 arquivos no cache, encontrado: {stats['total_files']}")

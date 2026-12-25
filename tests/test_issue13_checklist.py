@@ -13,7 +13,10 @@ Testes unitários e de integração para a Issue #13:
 
 import os
 import json
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 import pdf_generator
 import server
 import parser
@@ -31,8 +34,16 @@ class TestIssue13ChecklistAndVisitsSelection(unittest.TestCase):
         cls.sample_xlsx = os.path.join(BASE_DIR, "planilhas_exemplo", "FNB 1A77 -7 -  Danilo Pereira - VW Fox - Prata.xlsx")
         
         # Garante banco indexado para testes
-        db_path = cache.get_db_path(BASE_DIR)
+        cls.test_dir = tempfile.mkdtemp(prefix="mecatronicar_issue13_")
+        db_path = os.path.join(cls.test_dir, "oficina_cache.db")
+        cls._db_patch = mock.patch.object(cache, "get_db_path", lambda base_dir=None: db_path)
+        cls._db_patch.start()
         cache.scan_and_index_folder(os.path.join(BASE_DIR, "planilhas_exemplo"), db_path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._db_patch.stop()
+        shutil.rmtree(cls.test_dir, ignore_errors=True)
 
     def test_checklist_has_mechanic_sections_and_no_prices(self):
         """T5: checklist traz anotações, teste de rodagem e responsável, e nenhum valor financeiro."""

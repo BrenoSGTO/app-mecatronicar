@@ -15,6 +15,7 @@ import sys
 import json
 import unittest
 import tempfile
+from unittest import mock
 import shutil
 import openpyxl
 import sqlite3
@@ -37,12 +38,21 @@ class TestMecatroniCarV2Integration(unittest.TestCase):
         cls.db_path = os.path.join(cls.test_dir, "test_cache.db")
         cache.init_db(cls.db_path)
         
+        # O banco do app fica isolado: a suíte não depende do oficina_cache.db da máquina
+        cls.app_db = os.path.join(cls.test_dir, "app_cache.db")
+        cls._db_patch = mock.patch.object(cache, "get_db_path", lambda base_dir=None: cls.app_db)
+        cls._db_patch.start()
+        cache.scan_and_index_folder(os.path.join(BASE_DIR, "planilhas_exemplo"), cls.app_db, full_parse=False)
+        for plate in ("BRA2E19", "XYZ9A12", "UVW2E78", "RST6D56", "KMT4J88"):
+            cache.get_car_history(plate, cls.app_db)  # lê o conteúdo destas planilhas
+
         # Inicia cliente de teste Flask
         server.app.config["TESTING"] = True
         cls.client = server.app.test_client()
 
     @classmethod
     def tearDownClass(cls):
+        cls._db_patch.stop()
         # Limpa pasta temporária
         try:
             shutil.rmtree(cls.test_dir, ignore_errors=True)

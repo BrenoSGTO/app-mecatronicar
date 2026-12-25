@@ -1676,6 +1676,7 @@ async function save() {
         saving = false;
         cotDirty = false;
         if (payload.cotacao && data.cotacao_saved === false) toast('A ficha foi salva, mas a cotação não. Abra a OS e confira a aba Cotação.', 'error');
+        if (payload.patio_status && data.patio_saved === false) toast('A ficha foi salva, mas o status do pátio não mudou. Ajuste no Início.', 'error');
         modal.forceClose();
         announceSaved(data, payload);
         refresh('cars', 'patio', 'agendamentos', 'nfStats');

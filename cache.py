@@ -239,8 +239,6 @@ PATIO_STATUSES = [
     "Entregue"
 ]
 
-VALID_PATIO_STATUSES = PATIO_STATUSES
-
 PATIO_STATUSES_DISPLAY = [
     "Em Diagnóstico",
     "Esperando Orçamento",
@@ -264,13 +262,6 @@ STATUS_DISPLAY_MAP = {
     "Liberado p/ Retirada por Terceiro": "Liberado p/ Retirada por Terceiro",
     "Entregue": "Entregue"
 }
-
-VALID_NF_STATUSES = [
-    "Pendente",
-    "Emitida",
-    "Cancelada",
-    "Nao Aplicavel"
-]
 
 def normalize_patio_status(status_str):
     if not status_str:
@@ -313,6 +304,28 @@ def _setup_patio_table(cur):
     cur.execute("CREATE INDEX IF NOT EXISTS idx_patio_plate ON patio_status(plate_clean)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_patio_file_path ON patio_status(file_path)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_patio_status ON patio_status(status)")
+    # Dados digitados ao dar entrada num carro que ainda não tem planilha.
+    _add_missing_columns(cur, "patio_status", [
+        ("client_name", "TEXT"),
+        ("car_model", "TEXT"),
+        ("car_color", "TEXT"),
+        ("third_party_phone", "TEXT"),
+    ])
+
+def _add_missing_columns(cur, table, columns):
+    """Migração: cria as colunas que faltam em bancos de versões anteriores."""
+    cur.execute(f"PRAGMA table_info({table})")
+    existing = {row[1] for row in cur.fetchall()}
+    for name, col_type in columns:
+        if name in existing:
+            continue
+        try:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():  # outro processo acabou de criar
+                log.error("Migração de %s falhou na coluna %s: %s", table, name, e)
+                raise
+
 
 def _setup_nf_table(cur):
     cur.execute("""
@@ -352,9 +365,7 @@ def _setup_nf_table(cur):
     cur.execute("CREATE INDEX IF NOT EXISTS idx_nf_plate_visit ON nf_control(plate_clean, visit_num)")
 
     # Garante migração de colunas adicionais para bancos já existentes
-    cur.execute("PRAGMA table_info(nf_control)")
-    cols = {row[1] for row in cur.fetchall()}
-    extra_cols = [
+    _add_missing_columns(cur, "nf_control", [
         ("plate", "TEXT"),
         ("plate_display", "TEXT"),
         ("client_name", "TEXT"),
@@ -373,13 +384,7 @@ def _setup_nf_table(cur):
         ("valor_pecas", "REAL DEFAULT 0.0"),
         ("data_emissao_pecas", "TEXT"),
         ("updated_time", "TEXT")
-    ]
-    for col_name, col_type in extra_cols:
-        if col_name not in cols:
-            try:
-                cur.execute(f"ALTER TABLE nf_control ADD COLUMN {col_name} {col_type}")
-            except Exception:
-                pass
+    ])
 
 def _setup_agendamentos_table(cur):
     cur.execute("""
@@ -407,20 +412,12 @@ def _setup_agendamentos_table(cur):
     cur.execute("CREATE INDEX IF NOT EXISTS idx_agendamentos_status ON agendamentos(status)")
 
     # Migração segura de colunas caso a tabela já exista
-    cur.execute("PRAGMA table_info(agendamentos)")
-    cols = {row[1] for row in cur.fetchall()}
-    extra_cols = [
+    _add_missing_columns(cur, "agendamentos", [
         ("car_plate_clean", "TEXT"),
         ("notes", "TEXT"),
         ("google_calendar_id", "TEXT"),
         ("google_calendar_sync_status", "TEXT DEFAULT 'pending'")
-    ]
-    for col_name, col_type in extra_cols:
-        if col_name not in cols:
-            try:
-                cur.execute(f"ALTER TABLE agendamentos ADD COLUMN {col_name} {col_type}")
-            except Exception:
-                pass
+    ])
 
 def _setup_agenda_table(cur):
     cur.execute("""
@@ -527,6 +524,14 @@ def init_db(db_path=None):
 def _init_db_schema(path):
     conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_S)
     try:
+        _create_schema(conn, path)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _create_schema(conn, path):
+    try:
         conn.execute("PRAGMA journal_mode = WAL")
     except sqlite3.OperationalError as e:
         log.warning("Não foi possível ativar WAL em %s: %s", path, e)
@@ -578,9 +583,6 @@ def _init_db_schema(path):
     )
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_template_name ON templates(name)")
-
-    conn.commit()
-    conn.close()
 
 def parse_date_sortable(date_str):
     if not date_str:
@@ -688,52 +690,14 @@ def _row_from_filename(fpath, mtime, fsize):
     }
 
 
-def _ensure_row_parsed(conn, cur, d):
-    """
-    Se a planilha foi indexada apenas pelo nome do arquivo (modo ultrarrápido),
-    lê o conteúdo interno do Excel sob demanda (apenas quando buscada/aberta)
-    e salva o resultado no banco SQLite para as próximas consultas.
-    """
-    fpath = d.get("file_path", "")
-    if d.get("data_json"):
-        try:
-            loaded = json.loads(d["data_json"])
-            if loaded.get("parser_version") == PARSER_VERSION and "servicos_items" in loaded:
-                d["details"] = loaded
-                return d, False
-        except ValueError:
-            log.warning("data_json inválido no cache para %s; relendo a planilha", fpath)
-
-    if not fpath or not os.path.exists(fpath):
-        d["details"] = None
-        return d, False
-
-    try:
-        st = os.stat(fpath)
-        parsed = _parse_file_resilient(fpath)
-    except FileBusyError as e:
-        log.info("Leitura sob demanda adiada (%s): %s", os.path.basename(fpath), e)
-        d["details"] = None
-        return d, False
-    except Exception:
-        log.exception("Falha ao ler a planilha %s", fpath)
-        d["details"] = None
-        return d, False
-
-    row = _row_from_parsed(fpath, parsed, st.st_mtime, st.st_size, fallback=d)
-    _upsert_file_row(cur, row)
-    row.pop("search_text", None)
-    d.update(row)
-    d["details"] = parsed
-    return d, True
-
-
-def _iter_spreadsheets(folder_path):
+def _iter_spreadsheets(folder_path, failures=None):
     """
     Lista (caminho, mtime, tamanho) das planilhas .xlsx/.xls da pasta, recursivamente.
     Usa os.scandir: no Windows o stat vem junto da listagem do diretório (sem
     uma chamada extra por arquivo), o que torna a reindexação sem mudanças barata.
+    O que não pôde ser lido é acrescentado à lista `failures`.
     """
+    failures = [] if failures is None else failures
     stack = [folder_path]
     while stack:
         current = stack.pop()
@@ -754,8 +718,10 @@ def _iter_spreadsheets(folder_path):
                         yield os.path.join(current, name), st.st_mtime, st.st_size
                     except OSError as e:
                         log.warning("Não foi possível ler %s: %s", entry.path, e)
+                        failures.append(entry.path)
         except OSError as e:
             log.warning("Não foi possível listar a pasta %s: %s", current, e)
+            failures.append(current)
 
 
 def _pending_parse_where():
@@ -782,7 +748,8 @@ def scan_and_index_folder(folder_path, db_path=None, progress_callback=None, ful
     conn = _connect(path)
     try:
         cur = conn.cursor()
-        all_files = list(_iter_spreadsheets(folder_path))
+        unreadable = []
+        all_files = list(_iter_spreadsheets(folder_path, unreadable))
         total_files = len(all_files)
         indexed_count = 0
         errors = []
@@ -826,6 +793,11 @@ def scan_and_index_folder(folder_path, db_path=None, progress_callback=None, ful
 
         existing = {fp for fp, _, _ in all_files}
         stale = [(fp,) for fp in cached if fp not in existing]
+        if unreadable:
+            # Pasta de rede fora do ar ou sem permissão: não dá para saber o que foi apagado.
+            # Remover agora sumiria com o histórico; a próxima varredura completa resolve.
+            log.warning("Varredura incompleta (%d itens ilegíveis): nada foi removido do índice", len(unreadable))
+            stale = []
         if stale:
             cur.executemany("DELETE FROM files WHERE file_path = ?", stale)
         _backfill_search_text(cur)
@@ -1160,9 +1132,8 @@ def search_files(query, db_path=None):
 
 def _ensure_rows_parsed(conn, cur, rows, max_parse=None):
     """
-    Versão em lote de _ensure_row_parsed: decodifica o data_json de cada linha e, para
-    as que ainda não têm conteúdo lido (até max_parse), lê a planilha FORA de transação
-    e grava tudo de uma vez no final.
+    Decodifica o data_json de cada linha e, para as planilhas indexadas só pelo nome do
+    arquivo (até max_parse), lê o conteúdo FORA de transação e grava tudo de uma vez no final.
     """
     to_write = []
     parsed_budget = len(rows) if max_parse is None else max_parse
@@ -1331,12 +1302,13 @@ def list_patio_status(status=None, db_path=None):
         p.mechanic_name,
         p.third_party_name,
         p.third_party_doc,
-        '' AS third_party_phone,
-        f.client_name AS client_name,
-        f.car_model AS car_model,
-        f.car_color AS car_color,
+        COALESCE(p.third_party_phone, '') AS third_party_phone,
+        COALESCE(NULLIF(f.client_name, ''), p.client_name) AS client_name,
+        COALESCE(NULLIF(f.car_model, ''), p.car_model) AS car_model,
+        COALESCE(NULLIF(f.car_color, ''), p.car_color) AS car_color,
         p.updated_at,
         p.notes,
+        f.file_path IS NOT NULL AS has_file,
         f.car_year,
         f.plate_display,
         f.entry_date,
@@ -1360,7 +1332,8 @@ def list_patio_status(status=None, db_path=None):
     rows = [dict(r) for r in cur.fetchall()]
 
     for row in rows:
-        if not row.get("client_name") and row.get("plate_clean"):
+        has_file = row.pop("has_file")
+        if (not has_file or not row.get("client_name")) and row.get("plate_clean"):
             cur.execute("""
             SELECT client_name, car_model, car_year, car_color, plate_display, entry_date, odometer
             FROM files
@@ -1406,14 +1379,16 @@ def get_patio_status(id=None, file_path=None, plate=None, db_path=None):
         conn.close()
         return None
 
+    # Mesma prioridade de list_patio_status: planilha vinculada, dados digitados na
+    # entrada e, por último, a visita mais recente da placa.
     res = dict(row)
+    f_match = None
     if res.get("file_path"):
         cur.execute("SELECT client_name, car_model, car_year, car_color, plate_display, entry_date, odometer FROM files WHERE file_path = ?", (res["file_path"],))
         f_match = cur.fetchone()
         if f_match:
-            for k, v in dict(f_match).items():
-                res.setdefault(k, v)
-    if not res.get("client_name") and res.get("plate_clean"):
+            res.update({k: v for k, v in dict(f_match).items() if v or k not in res})
+    if (not f_match or not res.get("client_name")) and res.get("plate_clean"):
         cur.execute("""
         SELECT client_name, car_model, car_year, car_color, plate_display, entry_date, odometer
         FROM files WHERE plate_clean = ? ORDER BY entry_date_sort DESC LIMIT 1
@@ -1510,10 +1485,10 @@ def update_patio_status(
         new_mechanic = mechanic if mechanic is not None else existing["mechanic_name"]
         new_third_name = third_name if third_name is not None else existing["third_party_name"]
         new_third_doc = third_doc if third_doc is not None else existing["third_party_doc"]
-        new_third_phone = third_phone if third_phone is not None else (existing["third_party_phone"] if "third_party_phone" in existing.keys() else "")
-        new_client = client if client is not None else (existing["client_name"] if "client_name" in existing.keys() else "")
-        new_model = model if model is not None else (existing["car_model"] if "car_model" in existing.keys() else "")
-        new_color = color if color is not None else (existing["car_color"] if "car_color" in existing.keys() else "")
+        new_third_phone = third_phone if third_phone is not None else existing["third_party_phone"]
+        new_client = client if client is not None else existing["client_name"]
+        new_model = model if model is not None else existing["car_model"]
+        new_color = color if color is not None else existing["car_color"]
         new_notes = notes if notes is not None else existing["notes"]
 
         cur.execute("""
@@ -1525,12 +1500,17 @@ def update_patio_status(
             mechanic_name = ?,
             third_party_name = ?,
             third_party_doc = ?,
+            third_party_phone = ?,
+            client_name = ?,
+            car_model = ?,
+            car_color = ?,
             updated_at = ?,
             notes = ?
         WHERE id = ?
         """, (
             new_file_path, new_plate, new_plate_clean, new_status,
-            new_mechanic, new_third_name, new_third_doc,
+            new_mechanic, new_third_name, new_third_doc, new_third_phone,
+            new_client, new_model, new_color,
             now_str, new_notes, target_id
         ))
         saved_id = target_id
@@ -1539,12 +1519,14 @@ def update_patio_status(
         cur.execute("""
         INSERT INTO patio_status (
             file_path, plate, plate_clean, status,
-            mechanic_name, third_party_name, third_party_doc,
+            mechanic_name, third_party_name, third_party_doc, third_party_phone,
+            client_name, car_model, car_color,
             updated_at, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             file_path or "", plate_raw or "", p_clean or "", new_status,
-            mechanic or "", third_name or "", third_doc or "",
+            mechanic or "", third_name or "", third_doc or "", third_phone or "",
+            client or "", model or "", color or "",
             now_str, notes or ""
         ))
         saved_id = cur.lastrowid
@@ -1575,18 +1557,6 @@ def delete_patio_status(record_id=None, file_path=None, plate=None, id=None, db_
     conn.commit()
     conn.close()
     return deleted > 0
-
-set_patio_status = update_patio_status
-
-# Aliases de compatibilidade para endpoints e módulos que usam nomenclatura legado/alternativa
-def get_patio_cars(db_path=None):
-    return list_patio_status(db_path=db_path)
-
-def get_patio_car_by_id(car_id, db_path=None):
-    return get_patio_status(id=car_id, db_path=db_path)
-
-def get_patio_car_by_plate(plate, db_path=None):
-    return get_patio_status(plate=plate, db_path=db_path)
 
 def save_patio_car(data, db_path=None):
     return update_patio_status(
@@ -1873,27 +1843,11 @@ def update_nf_control(
 
     if existing:
         existing = dict(existing)
-        target_id = existing["id"]
-        new_file_path = file_path if file_path is not None else existing["file_path"]
-        new_plate = raw_plate if raw_plate else existing.get("plate", "")
-        new_plate_clean = p_clean if p_clean else existing["plate_clean"]
-        new_plate_disp = plate_disp if plate_disp else existing.get("plate_display", "")
-        new_client = client_name if client_name else existing.get("client_name", "")
-        new_model = car_model if car_model else existing.get("car_model", "")
-        new_entry = entry_date if entry_date else existing.get("entry_date", "")
-        new_visit_num = v_num if v_num else existing["visit_num"]
-
-        new_nfse_status = nfse_status if nfse_status is not None else existing["nfse_status"]
-        new_nfse_number = nfse_number if nfse_number is not None else existing["nfse_number"]
-        new_nfse_date = nfse_date if nfse_date is not None else existing.get("nfse_date", "")
-        new_nfse_val = val_serv_f if nfse_value is not None else (existing.get("nfse_value") or 0.0)
-
-        new_nfe_status = nfe_status if nfe_status is not None else existing["nfe_status"]
-        new_nfe_number = nfe_number if nfe_number is not None else existing["nfe_number"]
-        new_nfe_date = nfe_date if nfe_date is not None else existing.get("nfe_date", "")
-        new_nfe_val = val_pec_f if nfe_value is not None else (existing.get("nfe_value") or 0.0)
-
-        new_notes = notes if notes is not None else existing["notes"]
+        # Quem registra só a NFS-e não manda o valor da NF-e (e vice-versa): mantém o gravado.
+        if nfse_value is None:
+            val_serv_f = existing.get("nfse_value") or existing.get("valor_servico") or 0.0
+        if nfe_value is None:
+            val_pec_f = existing.get("nfe_value") or existing.get("valor_pecas") or 0.0
 
     cur.execute("PRAGMA table_info(nf_control)")
     cols = {row[1] for row in cur.fetchall()}
@@ -2046,15 +2000,15 @@ def _compute_nf_queue(filter_type='pending', query='', db_path=None):
         if val_serv == 0.0 and r["valor_servico"]:
             try:
                 val_serv = float(r["valor_servico"])
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                log.warning("Valor de serviço inválido no controle fiscal %s", r["nf_id"])
 
         val_pec = parse_currency_float(tot_pecas_str)
         if val_pec == 0.0 and r["valor_pecas"]:
             try:
                 val_pec = float(r["valor_pecas"])
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                log.warning("Valor de peças inválido no controle fiscal %s", r["nf_id"])
 
         val_tot = val_serv + val_pec if (val_serv + val_pec) > 0 else parse_currency_float(tot_geral_str)
 
@@ -2190,15 +2144,6 @@ def get_pending_nf_list(db_path=None):
     """
     return list_nf_control(pending_only=True, db_path=db_path)
 
-set_nf_control = update_nf_control
-
-# Aliases de compatibilidade para controle fiscal
-def get_nf_records(db_path=None):
-    return list_nf_control(db_path=db_path)
-
-def get_nf_by_plate(plate, db_path=None):
-    return get_nf_control(plate_clean=plate, db_path=db_path)
-
 def save_nf_control(data=None, db_path=None, **kwargs):
     payload = {}
     if isinstance(data, dict):
@@ -2207,9 +2152,6 @@ def save_nf_control(data=None, db_path=None, **kwargs):
         payload["data"] = data
     payload.update(kwargs)
     return update_nf_control(db_path=db_path, **payload)
-
-def get_pending_nfs(db_path=None):
-    return get_nf_queue(filter_type='pending', db_path=db_path).get("queue", [])
 
 def is_indexed_file(fpath, db_path=None):
     """True se o caminho já está no índice de planilhas."""
@@ -2307,8 +2249,8 @@ def get_car_lookup(plate, db_path=None):
     client_info = {
         "client_name": details.get("client_name") or latest.get("client_name") or "",
         "phone": details.get("phone") or "",
-        "phone_res": details.get("phone_res") or "",
-        "phone_com": details.get("phone_com") or "",
+        "phone_res": details.get("tel_res") or "",
+        "phone_com": details.get("tel_com") or "",
         "cpf": details.get("cpf") or "",
         "rg": details.get("rg") or "",
         "email": details.get("email") or "",
@@ -2383,10 +2325,11 @@ def get_quick_suggestions(db_path=None):
     ]
     
     path = db_path or get_db_path()
+    init_db(path)
     pecas_db = []
     servicos_db = []
+    conn = _connect(path)
     try:
-        conn = _connect(path)
         cur = conn.cursor()
         cur.execute("SELECT data_json FROM files WHERE data_json IS NOT NULL AND data_json != ''")
         for (dj,) in cur.fetchall():
@@ -2400,12 +2343,13 @@ def get_quick_suggestions(db_path=None):
                     desc = str(s.get("description", "")).strip()
                     if desc and len(desc) > 2 and desc not in servicos_db and desc not in default_servicos:
                         servicos_db.append(desc)
-            except Exception:
-                pass
+            except (ValueError, AttributeError, TypeError):
+                log.warning("Sugestões: conteúdo inválido no cache ignorado")
+    except sqlite3.Error as e:
+        log.warning("Sugestões: usando só a lista padrão: %s", e)
+    finally:
         conn.close()
-    except Exception:
-        pass
-        
+
     return {
         "pecas": default_pecas + pecas_db[:30],
         "servicos": default_servicos + servicos_db[:30]
@@ -2419,10 +2363,10 @@ def parse_any_date(date_val):
     """Converte valores variados de data (strings DD/MM/AAAA, AAAA-MM-DD, DD/MM/AA ou objetos date) em datetime.date."""
     if not date_val:
         return None
-    if isinstance(date_val, datetime.date):
-        return date_val
     if isinstance(date_val, datetime.datetime):
         return date_val.date()
+    if isinstance(date_val, datetime.date):
+        return date_val
     s = str(date_val).strip()
     m = re.match(r'^(\d{1,2})/(\d{1,2})/(\d{4})', s)
     if m:
@@ -2460,6 +2404,21 @@ def get_analytics(period='30', db_path=None, ref_date=None):
                           lambda: _compute_analytics(period, path, ref_date))
 
 
+def _items_total(items):
+    """Soma dos itens da OS; sem total na linha, usa quantidade x valor unitário."""
+    total = 0.0
+    for item in items or []:
+        line = parse_currency_float(item.get("total_price"))
+        if line <= 0:
+            raw_qty = item.get("quantity") or "1"
+            qty = parse_currency_float(raw_qty)
+            if qty == 0 and str(raw_qty).strip(" 0,."):
+                qty = 1.0  # quantidade em texto livre (ex.: "1 jogo")
+            line = max(0.0, parse_currency_float(item.get("unit_price"))) * qty
+        total += line
+    return total
+
+
 def _compute_analytics(period='30', db_path=None, ref_date=None):
     """
     Agregação e cálculo de métricas analíticas da oficina mecânica (Issue #16):
@@ -2495,9 +2454,9 @@ def _compute_analytics(period='30', db_path=None, ref_date=None):
                 nf_lookup[fp] = (vs, vp)
             if pc:
                 nf_lookup[(pc, vn)] = (vs, vp)
-    except Exception:
-        pass
-        
+    except (sqlite3.Error, TypeError, ValueError) as e:
+        log.warning("Métricas: valores do controle fiscal ignorados: %s", e)
+
     cur.execute("""
     SELECT file_path, file_name, plate, plate_clean, plate_display,
            client_name, car_model, car_year, car_color, visit_num,
@@ -2534,37 +2493,13 @@ def _compute_analytics(period='30', db_path=None, ref_date=None):
         # Valores financeiros de autopeças
         tp = parse_currency_float(d.get("total_pecas"))
         if tp == 0.0:
-            for item in d.get("pecas_items", []):
-                t_item = parse_currency_float(item.get("total_price"))
-                if t_item > 0:
-                    tp += t_item
-                else:
-                    u_item = parse_currency_float(item.get("unit_price"))
-                    q_val = item.get("quantity") or 1
-                    try:
-                        q_num = float(q_val)
-                    except Exception:
-                        q_num = 1.0
-                    if u_item > 0:
-                        tp += u_item * q_num
-                        
+            tp = _items_total(d.get("pecas_items"))
+
         # Valores financeiros de mão de obra (serviços)
         ts = parse_currency_float(d.get("total_servicos"))
         if ts == 0.0:
-            for item in d.get("servicos_items", []):
-                t_item = parse_currency_float(item.get("total_price"))
-                if t_item > 0:
-                    ts += t_item
-                else:
-                    u_item = parse_currency_float(item.get("unit_price"))
-                    q_val = item.get("quantity") or 1
-                    try:
-                        q_num = float(q_val)
-                    except Exception:
-                        q_num = 1.0
-                    if u_item > 0:
-                        ts += u_item * q_num
-                        
+            ts = _items_total(d.get("servicos_items"))
+
         # Fallback de valores via nf_control se zerados
         if tp == 0.0 and ts == 0.0:
             fp = r["file_path"] or ""
@@ -2793,13 +2728,6 @@ def _compute_analytics(period='30', db_path=None, ref_date=None):
 # ==============================================================================
 # MÓDULO DE AGENDAMENTOS / CALENDÁRIO (Issue #15)
 # ==============================================================================
-
-VALID_AGENDAMENTO_STATUSES = [
-    "agendado",
-    "confirmado",
-    "concluido",
-    "cancelado"
-]
 
 def _normalize_date_iso(date_str):
     """
