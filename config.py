@@ -1,8 +1,16 @@
 # -*- coding: utf-8 -*-
 import os
 import json
+import logging
+import shutil
+import threading
 
 CONFIG_FILE = "config.json"
+
+log = logging.getLogger("mecatronicar.config")
+
+# O servidor atende em várias threads: leitura e gravação não podem se cruzar.
+_lock = threading.Lock()
 
 def get_config_path(base_dir=None):
     if base_dir:
@@ -24,20 +32,30 @@ def load_config(base_dir=None):
     
     if os.path.exists(cpath):
         try:
-            with open(cpath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                default_config.update(data)
-        except Exception:
-            pass
+            with _lock, open(cpath, "r", encoding="utf-8") as f:
+                default_config.update(json.load(f))
+        except (OSError, ValueError, TypeError) as e:
+            log.error("config.json ilegível, usando os valores padrão: %s", e)
+            if not isinstance(e, OSError):
+                # O próximo save_config gravaria os padrões por cima (perdendo a pasta das
+                # planilhas); guarda uma cópia para dar para recuperar.
+                try:
+                    shutil.copy2(cpath, cpath + ".invalido")
+                except OSError as copy_error:
+                    log.error("Não foi possível guardar a cópia do config.json: %s", copy_error)
             
     return default_config
 
 def save_config(config_dict, base_dir=None):
     cpath = get_config_path(base_dir)
+    tmp_path = cpath + ".tmp"
     try:
-        with open(cpath, "w", encoding="utf-8") as f:
-            json.dump(config_dict, f, ensure_ascii=False, indent=2)
+        # Grava ao lado e troca no fim: uma queda no meio não deixa o arquivo pela metade.
+        with _lock:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(config_dict, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, cpath)
         return True
     except Exception as e:
-        print("Erro salvando config:", e)
+        log.error("Erro salvando config.json: %s", e)
         return False
