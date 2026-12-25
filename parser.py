@@ -2,9 +2,13 @@
 import os
 import re
 import datetime
+import functools
+import logging
 import threading
 import unicodedata
 import xlrd
+
+log = logging.getLogger("mecatronicar.parser")
 
 # openpyxl é importado sob demanda (_openpyxl()): o import custa ~0,5 s e atrasava a
 # subida do servidor/abertura da janela, mesmo sem nenhuma planilha para ler ainda.
@@ -164,8 +168,8 @@ def format_date_val(val, datemode=0):
             try:
                 dt = xlrd.xldate_as_datetime(float(val), datemode)
                 return dt.strftime("%d/%m/%Y")
-            except Exception:
-                pass
+            except (ValueError, OverflowError, xlrd.xldate.XLDateError):
+                pass  # não era data: devolve o número como está
         return str(val)
     return str(val).strip()
 
@@ -283,1110 +287,445 @@ def parse_file(filepath):
     else:
         raise ValueError(f"Formato não suportado: {ext}")
 
-def parse_xlsx(filepath):
-    filename = os.path.basename(filepath)
-    meta_fn = parse_filename(filename)
-    
-    wb = _load_workbook_for_reading(filepath)
-    all_sheet_names = wb.sheetnames
-    
-    sheet_name = 'Plan1' if 'Plan1' in all_sheet_names else all_sheet_names[0]
-    ws = wb[sheet_name]
-    
-    client_name = ""
-    phone = ""
-    tel_res = ""
-    tel_com = ""
-    cpf = ""
-    rg = ""
-    email = ""
-    address = ""
-    address_num = ""
-    address_compl = ""
-    neighborhood = ""
-    city = ""
-    cep = ""
+# ------------------------------------------------------------------------------
+# Leitura da ficha (.xlsx e .xls)
+# ------------------------------------------------------------------------------
+# Os dois formatos têm o mesmo layout; só muda a biblioteca. _XlsxSheet e _XlsSheet
+# dão a mesma visão da aba (linhas e colunas a partir de 1, célula vazia = None) e o
+# resto do código não sabe de qual arquivo os dados vieram.
 
-    car_brand = ""
-    car_model = ""
-    car_year = ""
-    car_plate = ""
-    car_color = ""
-    car_fuel = ""
-    car_chassis = ""
-    
-    entry_date = ""
-    entry_time = ""
-    exit_date = ""
-    exit_time = ""
-    odometer = ""
-    complaint = ""
-    payment_method = ""
-    
-    complaint_comment = ""
-    model_comment = ""
-    plate_comment = ""
-    
-    subtotal = ""
-    discount = ""
-    total = ""
-    total_pecas = ""
-    total_servicos = ""
-    
-    rows_data = []
-    
-    max_r = min(ws.max_row, 200)
-    max_c = min(ws.max_column, 15)
-    
-    pecas_row_idx = -1
-    servico_row_idx = -1
-    totais_row_idx = -1
-    
-    for r in range(1, max_r + 1):
-        for c in range(1, max_c + 1):
-            cell = ws.cell(r, c)
-            val = str(cell.value or '').strip()
-            val_clean = remove_accents(val).lower()
-            
-            if val_clean.startswith('nome:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    client_name = str(c_val).strip()
-            elif val_clean.startswith('end.:') or val_clean.startswith('endereco:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    address = str(c_val).strip()
-            elif val_clean in ('nº:', 'no:', 'n°:', 'num:', 'numero:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val is not None and str(c_val).strip() != '':
-                    address_num = format_number_val(c_val)
-            elif val_clean.startswith('compl.:') or val_clean.startswith('complemento:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val is not None and str(c_val).strip() != '':
-                    address_compl = format_number_val(c_val)
-            elif val_clean.startswith('bairro:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    neighborhood = str(c_val).strip()
-            elif val_clean.startswith('cidade:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    city = str(c_val).strip()
-            elif val_clean.startswith('cep:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val is not None and str(c_val).strip() != '':
-                    cep = str(c_val).strip()
-            elif 'tel. res' in val_clean:
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    tel_res = str(c_val).strip()
-            elif 'tel. com' in val_clean:
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    tel_com = str(c_val).strip()
-            elif 'celular:' in val_clean:
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    phone = str(c_val).strip()
-            elif val_clean.startswith('cpf:') or val_clean.startswith('cnpj:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val is not None and str(c_val).strip() != '':
-                    cpf = str(c_val).strip()
-            elif val_clean.startswith('rg:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val is not None and str(c_val).strip() != '':
-                    rg = str(c_val).strip()
-            elif val_clean.startswith('email:') or val_clean.startswith('e-mail:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    email = str(c_val).strip()
-            elif val_clean.startswith('marca:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    car_brand = str(c_val).strip()
-            elif val_clean.startswith('modelo:'):
-                c_cell = ws.cell(r, c + 1)
-                if c_cell.value:
-                    car_model = str(c_cell.value).strip()
-                if c_cell.comment:
-                    model_comment = c_cell.comment.text.strip()
-            elif val_clean.startswith('ano:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    car_year = format_number_val(c_val)
-            elif val_clean.startswith('placa:'):
-                c_cell = ws.cell(r, c + 1)
-                if c_cell.value:
-                    car_plate = str(c_cell.value).strip()
-                if c_cell.comment:
-                    plate_comment = c_cell.comment.text.strip()
-            elif val_clean.startswith('cor:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    car_color = str(c_val).strip()
-            elif val_clean.startswith('combust.'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    car_fuel = str(c_val).strip()
-            elif val_clean.startswith('chassi:'):
-                c_val = ws.cell(r, c + 1).value
-                if c_val:
-                    car_chassis = str(c_val).strip()
-            elif 'data de entrada:' in val_clean:
-                for offset in (1, 2):
-                    target = ws.cell(r, c + offset)
-                    if target.value:
-                        entry_date = format_date_val(target.value)
-                        break
-                for offset_h in range(2, 6):
-                    if c + offset_h <= max_c:
-                        h_lbl = remove_accents(str(ws.cell(r, c + offset_h).value or '')).lower().strip()
-                        if h_lbl.startswith('hora:'):
-                            h_val = ws.cell(r, c + offset_h + 1).value
-                            if h_val:
-                                entry_time = format_time_val(h_val)
-                            break
-            elif 'data de saida:' in val_clean or 'data de saida :' in val_clean:
-                for offset in (1, 2):
-                    target = ws.cell(r, c + offset)
-                    if target.value:
-                        exit_date = format_date_val(target.value)
-                        break
-                for offset_h in range(2, 6):
-                    if c + offset_h <= max_c:
-                        h_lbl = remove_accents(str(ws.cell(r, c + offset_h).value or '')).lower().strip()
-                        if h_lbl.startswith('hora:'):
-                            h_val = ws.cell(r, c + offset_h + 1).value
-                            if h_val:
-                                exit_time = format_time_val(h_val)
-                            break
-            elif 'hodometro:' in val_clean or 'odometro:' in val_clean:
-                for offset in range(1, 4):
-                    target = ws.cell(r, c + offset)
-                    if target.value is not None and str(target.value).strip() != '' and not odometer:
-                        odometer = format_number_val(target.value)
-                        break
-            elif 'forma de pagamento:' in val_clean:
-                for offset in range(1, 5):
-                    if c + offset <= max_c:
-                        p_val = ws.cell(r, c + offset).value
-                        if p_val is not None and str(p_val).strip() != '':
-                            payment_method = str(p_val).strip()
-                            break
-            elif is_pecas_header(val_clean) and pecas_row_idx == -1 and r > 18:
-                pecas_row_idx = r
-            elif is_servico_header(val_clean) and servico_row_idx == -1 and r > 18:
-                servico_row_idx = r
-            elif 'subtotal:' in val_clean and totais_row_idx == -1 and r > 24:
-                totais_row_idx = r
-                for offset in range(1, 4):
-                    target = ws.cell(r, c + offset)
-                    if target.value is not None and str(target.value).strip() != '':
-                        if not subtotal:
-                            subtotal = format_currency_val(target.value)
-                        elif c + offset == 9 and parse_currency_float(target.value) > 0:
-                            total_servicos = format_currency_val(target.value)
-                if not total_servicos and max_c >= 9:
-                    v9 = ws.cell(r, 9).value
-                    if v9 is not None and parse_currency_float(v9) > 0 and c + 1 != 9:
-                        total_servicos = format_currency_val(v9)
-            elif val_clean == 'total:' and r > 24:
-                for offset in range(1, 4):
-                    target = ws.cell(r, c + offset)
-                    if target.value is not None and str(target.value).strip() != '':
-                        total = format_currency_val(target.value)
-                        break
-            elif val_clean == 'desconto:' and r > 24:
-                for offset in range(1, 4):
-                    target = ws.cell(r, c + offset)
-                    if target.value is not None and str(target.value).strip() != '':
-                        discount = format_currency_val(target.value)
-                        break
+_MAX_ROWS = 200
+_MAX_COLS = 15
 
-    if servico_row_idx == -1 and pecas_row_idx == 28 and totais_row_idx == 51:
-        servico_row_idx = 45
 
-    for r in range(20, min(pecas_row_idx if pecas_row_idx != -1 else 30, max_r)):
-        cell = ws.cell(r, 1)
-        val = str(cell.value or '').strip()
-        val_clean = remove_accents(val).lower()
-        if val and not any(k in val_clean for k in ['ordem de servico', 'data de entrada', 'data de saida', 'hora:']):
-            complaint = val
-            if cell.comment:
-                complaint_comment = cell.comment.text.strip()
+class _XlsxSheet:
+    datemode = 0
+    # Planilhas .xlsx gravadas por outros programas podem vir sem o valor calculado das
+    # fórmulas; aí o total da linha é refeito a partir de quantidade x unitário.
+    infer_line_total = True
+    complaint_end = 30  # sem o título "Peças", a reclamação é procurada antes desta linha
+    entry_label, exit_labels = 'data de entrada:', ('data de saida:', 'data de saida :')
+
+    def __init__(self, ws):
+        self._ws = ws
+        self.rows = min(ws.max_row, _MAX_ROWS)
+        self.cols = min(ws.max_column, _MAX_COLS)
+        # Uma leitura só: ws.cell() criaria um objeto para cada célula vazia consultada.
+        self._width = min(ws.max_column, _MAX_COLS + 6)  # o valor pode estar à direita do último rótulo
+        self._values = list(ws.iter_rows(max_row=self.rows, max_col=self._width, values_only=True))
+
+    def value(self, r, c):
+        return self._values[r - 1][c - 1] if r <= self.rows and c <= self._width else None
+
+    def is_date(self, r, c):
+        return isinstance(self.value(r, c), (datetime.datetime, datetime.date))
+
+    def note(self, r, c):
+        comment = self._ws.cell(r, c).comment
+        return comment.text.strip() if comment else ""
+
+    def color(self, r, c):
+        return get_xlsx_color(self._ws.cell(r, c))
+
+
+class _XlsSheet:
+    infer_line_total = False
+    complaint_end = 29
+    entry_label, exit_labels = 'data de entrada', ('data de saida',)
+
+    def __init__(self, wb, ws):
+        self._wb = wb
+        self._ws = ws
+        self.datemode = wb.datemode
+        self.rows = min(ws.nrows, _MAX_ROWS)
+        self.cols = min(ws.ncols, _MAX_COLS)
+
+    def value(self, r, c):
+        if r > self._ws.nrows or c > self._ws.ncols:
+            return None
+        val = self._ws.cell_value(r - 1, c - 1)
+        return None if val == '' else val
+
+    def is_date(self, r, c):
+        return self._ws.cell_type(r - 1, c - 1) == xlrd.XL_CELL_DATE
+
+    def note(self, r, c):
+        note = self._ws.cell_note_map.get((r - 1, c - 1))
+        return note.text.strip() if note else ""
+
+    def color(self, r, c):
+        return get_xls_color(self._wb, self._ws, r - 1, c - 1)
+
+
+def _is_blank(val):
+    return val is None or str(val).strip() == ''
+
+
+def _first_value(sheet, r, c, offsets):
+    """Primeira célula preenchida à direita do rótulo (as fichas mesclam colunas)."""
+    for offset in offsets:
+        val = sheet.value(r, c + offset)
+        if not _is_blank(val):
+            return val
+    return None
+
+
+def _text(val):
+    return str(val).strip()
+
+
+# (rótulos, campo, formato, aceita zero): o valor fica na célula à direita do rótulo.
+_FIELDS_BY_PREFIX = (
+    (('nome:',), 'client_name', _text, False),
+    (('end.:', 'endereco:'), 'address', _text, False),
+    (('nº:', 'no:', 'n°:', 'num:', 'numero:'), 'address_num', format_number_val, True),
+    (('compl.:', 'complemento:'), 'address_compl', format_number_val, True),
+    (('bairro:',), 'neighborhood', _text, False),
+    (('cidade:',), 'city', _text, False),
+    (('cep:',), 'cep', format_number_val, True),
+    (('cpf:', 'cnpj:'), 'cpf', format_number_val, True),
+    (('rg:',), 'rg', format_number_val, True),
+    (('email:', 'e-mail:'), 'email', _text, False),
+    (('marca:',), 'car_brand', _text, False),
+    (('modelo:',), 'car_model', _text, False),
+    (('ano:',), 'car_year', format_number_val, False),
+    (('placa:',), 'plate', _text, False),
+    (('cor:',), 'car_color', _text, False),
+    (('combust.',), 'car_fuel', _text, False),
+    (('chassi:',), 'car_chassis', _text, False),
+)
+_FIELDS_BY_CONTENT = (
+    ('tel. res', 'tel_res'),
+    ('tel. com', 'tel_com'),
+    ('celular:', 'phone'),
+)
+_FIELD_NOTES = {'car_model': 'model_comment', 'plate': 'plate_comment'}
+
+
+@functools.lru_cache(maxsize=4096)  # os rótulos se repetem em todas as fichas
+def _find_field(label):
+    for prefixes, name, fmt, allow_zero in _FIELDS_BY_PREFIX:
+        # O número do endereço exige o rótulo exato ("no:" é começo de muita frase).
+        if label in prefixes if name == 'address_num' else label.startswith(prefixes):
+            return name, fmt, allow_zero
+    for piece, name in _FIELDS_BY_CONTENT:
+        if piece in label:
+            return name, format_number_val, False
+    return None
+
+
+def _read_datetime(sheet, r, c):
+    """Data ao lado do rótulo e a hora na mesma linha, depois de 'Hora:'."""
+    date = time = ""
+    for offset in (1, 2):
+        val = sheet.value(r, c + offset)
+        if val:
+            date = format_date_val(val, sheet.datemode)
+            break
+    for col in range(c + 2, min(c + 6, sheet.cols + 1)):
+        if remove_accents(str(sheet.value(r, col) or '')).lower().strip().startswith('hora:'):
+            val = sheet.value(r, col + 1)
+            if val:
+                time = format_time_val(val, sheet.datemode)
+            break
+    return date, time
+
+
+_COLUMN_TITLES = ("quant.", "valor uni.", "valor tot.", "subtotal:", "total:", "desconto:")
+
+
+def _read_items(sheet, rows, section, servico_row, totais_row, totals, main_sheet):
+    """
+    Lê as linhas de peças e serviços. `totals` ("pecas"/"servicos") é completado com os
+    totais das linhas sem descrição que fecham cada bloco, quando ainda não se conhecem.
+    """
+    items = []
+    for r in rows:
+        if r == servico_row:
+            section = "Serviço"
+            continue
+        if r == totais_row:
             break
 
-    start_r = pecas_row_idx + 1 if pecas_row_idx != -1 else 28
-    end_r = totais_row_idx if totais_row_idx != -1 else max_r
-    
-    current_section = "Peças"
-    
-    for r in range(start_r, end_r + 1):
-        if r == servico_row_idx:
-            current_section = "Serviço"
+        desc_raw = sheet.value(r, 1)
+        desc = str(desc_raw or '').strip()
+        looks_like_date = main_sheet and isinstance(desc_raw, (int, float)) and 20000 < desc_raw < 70000
+        if desc_raw is not None and (looks_like_date or sheet.is_date(r, 1)):
+            desc = format_date_val(desc_raw, sheet.datemode)
+
+        color = None
+        comment = ""
+        for c in range(1, sheet.cols + 1):
+            color = color or sheet.color(r, c)
+            comment = comment or sheet.note(r, c)
+
+        qty_raw, unit_raw, total_raw = (sheet.value(r, c) if c <= sheet.cols else None for c in (7, 8, 9))
+        qty = format_number_val(qty_raw)
+        unit = format_currency_val(unit_raw)
+        line_total = format_currency_val(total_raw)
+        amount = parse_currency_float(total_raw)
+
+        if sheet.infer_line_total and main_sheet and amount == 0.0 and qty and unit and desc:
+            inferred = parse_currency_float(qty) * parse_currency_float(unit)
+            if parse_currency_float(qty) > 0 and inferred > 0:
+                amount = inferred
+                line_total = format_currency_val(inferred)
+
+        if not desc and not comment:
+            if amount > 0:
+                if servico_row != -1 and r == servico_row - 1 and not totals["pecas"]:
+                    totals["pecas"] = line_total
+                elif totais_row != -1 and r in (totais_row - 1, totais_row - 2) and section == "Serviço" and not totals["servicos"]:
+                    totals["servicos"] = line_total
             continue
-        if r == totais_row_idx:
-            break
-            
-        desc_cell = ws.cell(r, 1)
-        desc_val = str(desc_cell.value or '').strip()
-        
-        if isinstance(desc_cell.value, (datetime.datetime, datetime.date)):
-            desc_val = format_date_val(desc_cell.value)
-        elif isinstance(desc_cell.value, (int, float)) and 20000 < desc_cell.value < 70000:
-            desc_val = format_date_val(desc_cell.value)
-            
-        row_color = None
-        row_comment = desc_cell.comment.text.strip() if desc_cell.comment else ""
-        
-        q_val = ""
-        u_val = ""
-        t_val = ""
-        t_raw = 0.0
-        
-        for c in range(1, max_c + 1):
-            cell = ws.cell(r, c)
-            c_color = get_xlsx_color(cell)
-            if c_color and not row_color:
-                row_color = c_color
-            if cell.comment and not row_comment:
-                row_comment = cell.comment.text.strip()
-                
-            if c == 7 and cell.value is not None:
-                q_val = format_number_val(cell.value)
-            elif c == 8 and cell.value is not None:
-                u_val = format_currency_val(cell.value)
-            elif c == 9 and cell.value is not None:
-                t_raw = parse_currency_float(cell.value)
-                t_val = format_currency_val(cell.value)
-
-        if (not t_val or t_raw == 0.0) and q_val and u_val and desc_val:
-            try:
-                q_num = parse_currency_float(q_val)
-                u_num = parse_currency_float(u_val)
-                if q_num > 0 and u_num > 0:
-                    t_raw = q_num * u_num
-                    t_val = format_currency_val(t_raw)
-            except Exception:
-                pass
-
-        if not desc_val and not row_comment:
-            if servico_row_idx != -1 and r == servico_row_idx - 1 and t_raw > 0 and not total_pecas:
-                total_pecas = t_val
-            elif totais_row_idx != -1 and r in (totais_row_idx - 1, totais_row_idx - 2) and current_section == "Serviço" and t_raw > 0 and not total_servicos:
-                total_servicos = t_val
+        if desc.lower() in _COLUMN_TITLES:
             continue
 
-        if desc_val.lower() in ("quant.", "valor uni.", "valor tot.", "subtotal:", "total:", "desconto:"):
-            continue
-
-        rows_data.append({
-            "section": current_section,
+        if not main_sheet:  # nas abas extras, zero é célula de fórmula sem uso
+            qty = "" if qty in ("0", "0,00") else qty
+            unit = "" if unit in ("R$ 0,00", "0") else unit
+            line_total = "" if line_total in ("R$ 0,00", "0") else line_total
+        items.append({
+            "section": section,
             "row_index": r,
-            "description": desc_val,
-            "quantity": q_val,
-            "unit_price": u_val,
-            "total_price": t_val,
-            "color": row_color,
-            "text_color": get_contrast_text_color(row_color),
-            "comment": row_comment
+            "description": desc,
+            "quantity": qty,
+            "unit_price": unit,
+            "total_price": line_total,
+            "color": color,
+            "text_color": get_contrast_text_color(color),
+            "comment": comment
         })
+    return items
 
-    pecas_items = [i for i in rows_data if i.get("section") != "Serviço"]
-    servicos_items = [i for i in rows_data if i.get("section") == "Serviço"]
 
-    s_pecas = sum(parse_currency_float(i.get("total_price")) for i in pecas_items)
-    s_serv = sum(parse_currency_float(i.get("total_price")) for i in servicos_items)
-    if not total_pecas and s_pecas > 0:
-        total_pecas = format_currency_val(s_pecas)
-    if not total_servicos and s_serv > 0:
-        total_servicos = format_currency_val(s_serv)
-    if not subtotal and (s_pecas + s_serv) > 0:
-        subtotal = format_currency_val(s_pecas + s_serv)
-    if not total and (s_pecas + s_serv) > 0:
-        disc_f = parse_currency_float(discount)
-        total = format_currency_val(max(0.0, s_pecas + s_serv - disc_f))
+def _split_items(items, totals):
+    """Separa peças e serviços e completa os totais que a planilha não trouxe."""
+    pecas = [i for i in items if i["section"] != "Serviço"]
+    servicos = [i for i in items if i["section"] == "Serviço"]
+    sum_pecas = sum(parse_currency_float(i["total_price"]) for i in pecas)
+    sum_servicos = sum(parse_currency_float(i["total_price"]) for i in servicos)
+    if not totals["pecas"] and sum_pecas > 0:
+        totals["pecas"] = format_currency_val(sum_pecas)
+    if not totals["servicos"] and sum_servicos > 0:
+        totals["servicos"] = format_currency_val(sum_servicos)
+    return pecas, servicos, sum_pecas + sum_servicos
 
-    extra_sheets_data = []
-    for sec_name in all_sheet_names[1:]:
+
+def _parse_main_sheet(sheet):
+    d = dict.fromkeys((
+        "client_name", "phone", "tel_res", "tel_com", "cpf", "rg", "email",
+        "address", "address_num", "address_compl", "neighborhood", "city", "cep",
+        "car_brand", "car_model", "model_comment", "car_year", "plate", "plate_comment",
+        "car_color", "car_fuel", "car_chassis",
+        "entry_date", "entry_time", "exit_date", "exit_time", "odometer",
+        "complaint", "complaint_comment", "payment_method",
+        "subtotal", "discount", "total",
+    ), "")
+    totals = {"pecas": "", "servicos": ""}
+    pecas_row = servico_row = totais_row = -1
+
+    for r in range(1, sheet.rows + 1):
+        for c in range(1, sheet.cols + 1):
+            raw = sheet.value(r, c)
+            if not raw or not isinstance(raw, str):
+                continue
+            label = remove_accents(raw.strip()).lower()
+
+            field = _find_field(label)
+            if field:
+                name, fmt, allow_zero = field
+                val = sheet.value(r, c + 1)
+                if val or (allow_zero and not _is_blank(val)):
+                    d[name] = fmt(val)
+                if name in _FIELD_NOTES:
+                    d[_FIELD_NOTES[name]] = sheet.note(r, c + 1) or d[_FIELD_NOTES[name]]
+            elif sheet.entry_label in label:
+                date, time = _read_datetime(sheet, r, c)
+                d["entry_date"] = date or d["entry_date"]
+                d["entry_time"] = time or d["entry_time"]
+            elif any(exit_label in label for exit_label in sheet.exit_labels):
+                date, time = _read_datetime(sheet, r, c)
+                d["exit_date"] = date or d["exit_date"]
+                d["exit_time"] = time or d["exit_time"]
+            elif 'hodometro:' in label or 'odometro:' in label:
+                if not d["odometer"]:
+                    d["odometer"] = format_number_val(_first_value(sheet, r, c, range(1, 4)))
+            elif 'forma de pagamento:' in label:
+                val = _first_value(sheet, r, c, range(1, min(5, sheet.cols - c + 1)))
+                if val is not None:
+                    d["payment_method"] = _text(val)
+            elif is_pecas_header(label) and pecas_row == -1 and r > 18:
+                pecas_row = r
+            elif is_servico_header(label) and servico_row == -1 and r > 18:
+                servico_row = r
+            elif 'subtotal:' in label and totais_row == -1 and r > 24:
+                totais_row = r
+                for col in range(c + 1, c + 4):
+                    val = sheet.value(r, col)
+                    if _is_blank(val):
+                        continue
+                    if not d["subtotal"]:
+                        d["subtotal"] = format_currency_val(val)
+                    elif col == 9 and parse_currency_float(val) > 0:
+                        totals["servicos"] = format_currency_val(val)
+                if not totals["servicos"] and sheet.cols >= 9 and c + 1 != 9:
+                    val = sheet.value(r, 9)
+                    if parse_currency_float(val) > 0:
+                        totals["servicos"] = format_currency_val(val)
+            elif label in ('total:', 'desconto:') and r > 24:
+                val = _first_value(sheet, r, c, range(1, 4))
+                if val is not None:
+                    d["total" if label == 'total:' else "discount"] = format_currency_val(val)
+
+    # Modelo antigo sem o título "Serviços": as posições são fixas.
+    if servico_row == -1 and pecas_row == 28 and totais_row == 51:
+        servico_row = 45
+
+    for r in range(20, min(pecas_row if pecas_row != -1 else sheet.complaint_end, sheet.rows + 1)):
+        val = str(sheet.value(r, 1) or '').strip()
+        label = remove_accents(val).lower()
+        if val and not any(k in label for k in ('ordem de servico', 'data de entrada', 'data de saida', 'hora:')):
+            d["complaint"] = val
+            d["complaint_comment"] = sheet.note(r, 1)
+            break
+
+    rows = range(pecas_row + 1 if pecas_row != -1 else 28,
+                 (totais_row if totais_row != -1 else sheet.rows) + 1)
+    items = _read_items(sheet, rows, "Peças", servico_row, totais_row, totals, main_sheet=True)
+    pecas, servicos, items_total = _split_items(items, totals)
+    if items_total > 0:
+        d["subtotal"] = d["subtotal"] or format_currency_val(items_total)
+        d["total"] = d["total"] or format_currency_val(max(0.0, items_total - parse_currency_float(d["discount"])))
+
+    d.update(items=items, pecas_items=pecas, servicos_items=servicos,
+             total_pecas=totals["pecas"], total_servicos=totals["servicos"])
+    return d
+
+
+def _parse_extra_sheet(sheet, sheet_name):
+    """Aba além da ficha: outra lista de peças/serviços ou, sem esses títulos, texto livre."""
+    pecas_row = servico_row = totais_row = -1
+    money = {"subtotal:": "", "total:": "", "desconto:": ""}
+
+    for r in range(1, sheet.rows + 1):
+        for c in range(1, sheet.cols + 1):
+            raw = sheet.value(r, c)
+            if not raw:
+                continue
+            label = remove_accents(str(raw).strip()).lower()
+            if is_pecas_header(label) and pecas_row == -1 and c <= 3:
+                pecas_row = r
+            elif is_servico_header(label) and servico_row == -1 and c <= 3:
+                servico_row = r
+            else:
+                if "subtotal:" in label and totais_row == -1:
+                    totais_row = r
+                    key = "subtotal:"
+                elif label in ("total:", "desconto:"):
+                    key = label
+                else:
+                    continue
+                for col in range(c + 1, min(c + 3, sheet.cols) + 1):
+                    val = sheet.value(r, col)
+                    if not _is_blank(val) and str(val).strip() not in ("0", "0.0"):
+                        money[key] = format_currency_val(val)
+                        break
+
+    result = {
+        "sheet_name": sheet_name, "title": "",
+        "items": [], "pecas_items": [], "servicos_items": [],
+        "total_pecas": "", "total_servicos": "", "grid_rows": [],
+        "subtotal": "", "discount": "", "total": ""
+    }
+
+    first_row = pecas_row if pecas_row != -1 else servico_row
+    if first_row == -1:
+        for r in range(1, sheet.rows + 1):
+            values = (sheet.value(r, c) for c in range(1, sheet.cols + 1))
+            cells = ["" if v is None else str(v).strip() for v in values]
+            if not any(s and s not in ("0", "0.0") for s in cells):
+                continue
+            while not cells[-1]:
+                cells.pop()
+            while not cells[0]:
+                cells.pop(0)
+            result["grid_rows"].append(cells)
+        return result if result["grid_rows"] else None
+
+    notes = []
+    for r in range(1, first_row):
+        for c in range(1, sheet.cols + 1):
+            val = str(sheet.value(r, c) or "").strip()
+            if val and remove_accents(val).lower() not in ("pecas", "quant.", "valor uni.", "valor tot."):
+                notes.append(val)
+
+    totals = {"pecas": "", "servicos": ""}
+    rows = range(first_row + 1, (totais_row if totais_row != -1 else sheet.rows) + 1)
+    items = _read_items(sheet, rows, "Peças" if pecas_row != -1 else "Serviço",
+                        servico_row, totais_row, totals, main_sheet=False)
+    money = {k: "" if v == "R$ 0,00" else v for k, v in money.items()}
+    if not items and not notes and not money["subtotal:"] and not money["total:"]:
+        return None
+
+    pecas, servicos, _ = _split_items(items, totals)
+    result.update(
+        title=" • ".join(notes), items=items, pecas_items=pecas, servicos_items=servicos,
+        total_pecas=totals["pecas"], total_servicos=totals["servicos"],
+        subtotal=money["subtotal:"], discount=money["desconto:"], total=money["total:"],
+    )
+    return result
+
+
+def _parse_workbook(filepath, file_format, sheet_names, active_sheet, open_sheet):
+    filename = os.path.basename(filepath)
+    meta = parse_filename(filename)
+    d = _parse_main_sheet(open_sheet(active_sheet))
+
+    extra_sheets = []
+    for name in sheet_names:
+        if name == active_sheet:
+            continue
         try:
-            sec_parsed = parse_secondary_xlsx_sheet(wb[sec_name], sec_name)
-            if sec_parsed:
-                extra_sheets_data.append(sec_parsed)
+            extra = _parse_extra_sheet(open_sheet(name), name)
         except Exception:
-            pass
+            # A ficha principal continua valendo; a falha não pode passar despercebida.
+            log.exception("Aba %r ignorada em %s", name, filename)
+            continue
+        if extra:
+            extra_sheets.append(extra)
 
-    final_plate = car_plate or meta_fn.get("plate", "")
-    final_owner = client_name or meta_fn.get("owner", "")
-    final_model = car_model or meta_fn.get("model", "")
-    final_color = car_color or meta_fn.get("color", "")
-    final_visit = meta_fn.get("visit_num", "")
-
-    return {
+    # O que a ficha não traz vem do nome do arquivo.
+    d["client_name"] = d["client_name"] or meta["owner"]
+    d["car_model"] = d["car_model"] or meta["model"]
+    d["car_color"] = d["car_color"] or meta["color"]
+    d["plate"] = d["plate"] or meta["plate"]
+    d["phone"] = d["phone"] or d["tel_res"] or d["tel_com"]
+    d.update({
         "parser_version": PARSER_VERSION,
         "file_path": filepath,
         "file_name": filename,
         "file_size": os.path.getsize(filepath),
         "file_mtime": os.path.getmtime(filepath),
-        "format": "xlsx",
-        "sheets": all_sheet_names,
-        "active_sheet": sheet_name,
-        "extra_sheets_data": extra_sheets_data,
-        "plate": final_plate,
-        "plate_clean": clean_plate(final_plate),
-        "plate_display": format_plate_display(final_plate),
-        "plate_comment": plate_comment,
-        "client_name": final_owner,
-        "phone": phone or tel_res or tel_com,
-        "tel_res": tel_res,
-        "tel_com": tel_com,
-        "cpf": cpf,
-        "rg": rg,
-        "email": email,
-        "address": address,
-        "address_num": address_num,
-        "address_compl": address_compl,
-        "neighborhood": neighborhood,
-        "city": city,
-        "cep": cep,
-        "car_brand": car_brand,
-        "car_model": final_model,
-        "model_comment": model_comment,
-        "car_year": car_year,
-        "car_color": final_color,
-        "car_fuel": car_fuel,
-        "car_chassis": car_chassis,
-        "visit_num": final_visit,
-        "entry_date": entry_date,
-        "entry_time": entry_time,
-        "exit_date": exit_date,
-        "exit_time": exit_time,
-        "odometer": odometer,
-        "complaint": complaint,
-        "complaint_comment": complaint_comment,
-        "payment_method": payment_method,
-        "items": rows_data,
-        "pecas_items": pecas_items,
-        "servicos_items": servicos_items,
-        "total_pecas": total_pecas,
-        "total_servicos": total_servicos,
-        "subtotal": subtotal,
-        "discount": discount,
-        "total": total
-    }
+        "format": file_format,
+        "sheets": sheet_names,
+        "active_sheet": active_sheet,
+        "extra_sheets_data": extra_sheets,
+        "plate_clean": clean_plate(d["plate"]),
+        "plate_display": format_plate_display(d["plate"]),
+        "visit_num": meta["visit_num"],
+    })
+    return d
 
-def parse_secondary_xlsx_sheet(ws, sheet_name):
-    max_r = min(ws.max_row, 200)
-    max_c = min(ws.max_column, 15)
-    pecas_row_idx = -1
-    servico_row_idx = -1
-    totais_row_idx = -1
-    subtotal = ""
-    discount = ""
-    total = ""
-    total_pecas = ""
-    total_servicos = ""
-    title_notes = []
 
-    for r in range(1, max_r + 1):
-        for c in range(1, max_c + 1):
-            val = str(ws.cell(r, c).value or "").strip()
-            if not val:
-                continue
-            val_clean = remove_accents(val).lower()
-            if is_pecas_header(val_clean) and pecas_row_idx == -1 and c <= 3:
-                pecas_row_idx = r
-            elif is_servico_header(val_clean) and servico_row_idx == -1 and c <= 3:
-                servico_row_idx = r
-            elif "subtotal:" in val_clean and totais_row_idx == -1:
-                totais_row_idx = r
-                for offset in range(1, 4):
-                    if c + offset <= max_c:
-                        v = ws.cell(r, c + offset).value
-                        if v is not None and str(v).strip() not in ("", "0", "0.0"):
-                            subtotal = format_currency_val(v)
-                            break
-            elif val_clean == "total:":
-                for offset in range(1, 4):
-                    if c + offset <= max_c:
-                        v = ws.cell(r, c + offset).value
-                        if v is not None and str(v).strip() not in ("", "0", "0.0"):
-                            total = format_currency_val(v)
-                            break
-            elif val_clean == "desconto:":
-                for offset in range(1, 4):
-                    if c + offset <= max_c:
-                        v = ws.cell(r, c + offset).value
-                        if v is not None and str(v).strip() not in ("", "0", "0.0"):
-                            discount = format_currency_val(v)
-                            break
+def parse_xlsx(filepath):
+    wb = _load_workbook_for_reading(filepath)
+    names = wb.sheetnames
+    active = 'Plan1' if 'Plan1' in names else names[0]
+    return _parse_workbook(filepath, "xlsx", names, active, lambda name: _XlsxSheet(wb[name]))
 
-    first_sec_row = pecas_row_idx if pecas_row_idx != -1 else servico_row_idx
-    if first_sec_row != -1:
-        for r in range(1, first_sec_row):
-            for c in range(1, max_c + 1):
-                v = str(ws.cell(r, c).value or "").strip()
-                if v and remove_accents(v).lower() not in ("pecas", "quant.", "valor uni.", "valor tot."):
-                    title_notes.append(v)
-
-        items = []
-        current_section = "Peças" if pecas_row_idx != -1 else "Serviço"
-        end_r = totais_row_idx if totais_row_idx != -1 else max_r
-        for r in range(first_sec_row + 1, end_r + 1):
-            if r == servico_row_idx:
-                current_section = "Serviço"
-                continue
-            if r == totais_row_idx:
-                break
-
-            desc_cell = ws.cell(r, 1)
-            desc_val = str(desc_cell.value or "").strip()
-            if isinstance(desc_cell.value, (datetime.datetime, datetime.date)):
-                desc_val = format_date_val(desc_cell.value)
-
-            row_color = None
-            row_comment = desc_cell.comment.text.strip() if desc_cell.comment else ""
-            q_val = ""
-            u_val = ""
-            t_val = ""
-            t_raw = 0.0
-
-            for c in range(1, max_c + 1):
-                cell = ws.cell(r, c)
-                c_color = get_xlsx_color(cell)
-                if c_color and not row_color:
-                    row_color = c_color
-                if cell.comment and not row_comment:
-                    row_comment = cell.comment.text.strip()
-                if c == 7 and cell.value is not None:
-                    q_val = format_number_val(cell.value)
-                elif c == 8 and cell.value is not None:
-                    u_val = format_currency_val(cell.value)
-                elif c == 9 and cell.value is not None:
-                    t_raw = parse_currency_float(cell.value)
-                    t_val = format_currency_val(cell.value)
-
-            if not desc_val and not row_comment:
-                if servico_row_idx != -1 and r == servico_row_idx - 1 and t_raw > 0 and not total_pecas:
-                    total_pecas = t_val
-                elif totais_row_idx != -1 and r in (totais_row_idx - 1, totais_row_idx - 2) and current_section == "Serviço" and t_raw > 0 and not total_servicos:
-                    total_servicos = t_val
-                continue
-            if desc_val.lower() in ("quant.", "valor uni.", "valor tot.", "subtotal:", "total:", "desconto:"):
-                continue
-
-            items.append({
-                "section": current_section,
-                "row_index": r,
-                "description": desc_val,
-                "quantity": q_val if q_val not in ("0", "0,00") else "",
-                "unit_price": u_val if u_val not in ("R$ 0,00", "0") else "",
-                "total_price": t_val if t_val not in ("R$ 0,00", "0") else "",
-                "color": row_color,
-                "text_color": get_contrast_text_color(row_color),
-                "comment": row_comment
-            })
-
-        if not items and not title_notes and subtotal in ("", "R$ 0,00") and total in ("", "R$ 0,00"):
-            return None
-
-        pecas_items = [i for i in items if i.get("section") != "Serviço"]
-        servicos_items = [i for i in items if i.get("section") == "Serviço"]
-        if not total_pecas:
-            s_p = sum(parse_currency_float(i.get("total_price")) for i in pecas_items)
-            if s_p > 0:
-                total_pecas = format_currency_val(s_p)
-        if not total_servicos:
-            s_s = sum(parse_currency_float(i.get("total_price")) for i in servicos_items)
-            if s_s > 0:
-                total_servicos = format_currency_val(s_s)
-
-        return {
-            "sheet_name": sheet_name,
-            "title": " • ".join(title_notes),
-            "items": items,
-            "pecas_items": pecas_items,
-            "servicos_items": servicos_items,
-            "total_pecas": total_pecas,
-            "total_servicos": total_servicos,
-            "grid_rows": [],
-            "subtotal": subtotal if subtotal != "R$ 0,00" else "",
-            "discount": discount if discount != "R$ 0,00" else "",
-            "total": total if total != "R$ 0,00" else ""
-        }
-    else:
-        grid_rows = []
-        for r in range(1, max_r + 1):
-            row_cells = []
-            has_text = False
-            for c in range(1, max_c + 1):
-                v = ws.cell(r, c).value
-                s = str(v).strip() if v is not None else ""
-                if s and s not in ("0", "0.0"):
-                    has_text = True
-                row_cells.append(s)
-            if has_text:
-                while row_cells and not row_cells[-1]:
-                    row_cells.pop()
-                while row_cells and not row_cells[0]:
-                    row_cells.pop(0)
-                if row_cells:
-                    grid_rows.append(row_cells)
-        if not grid_rows:
-            return None
-        return {
-            "sheet_name": sheet_name,
-            "title": "",
-            "items": [],
-            "pecas_items": [],
-            "servicos_items": [],
-            "total_pecas": "",
-            "total_servicos": "",
-            "grid_rows": grid_rows,
-            "subtotal": "",
-            "discount": "",
-            "total": ""
-        }
-
-def parse_secondary_xls_sheet(wb, ws, sheet_name):
-    nrows = min(ws.nrows, 200)
-    ncols = min(ws.ncols, 15)
-    pecas_row_idx = -1
-    servico_row_idx = -1
-    totais_row_idx = -1
-    subtotal = ""
-    discount = ""
-    total = ""
-    total_pecas = ""
-    total_servicos = ""
-    title_notes = []
-
-    for r in range(nrows):
-        for c in range(ncols):
-            val = str(ws.cell_value(r, c) or "").strip()
-            if not val:
-                continue
-            val_clean = remove_accents(val).lower()
-            if is_pecas_header(val_clean) and pecas_row_idx == -1 and c <= 2:
-                pecas_row_idx = r
-            elif is_servico_header(val_clean) and servico_row_idx == -1 and c <= 2:
-                servico_row_idx = r
-            elif "subtotal:" in val_clean and totais_row_idx == -1:
-                totais_row_idx = r
-                for offset in range(1, 4):
-                    if c + offset < ncols:
-                        v = ws.cell_value(r, c + offset)
-                        if v != "" and str(v).strip() not in ("0", "0.0"):
-                            subtotal = format_currency_val(v)
-                            break
-            elif val_clean == "total:":
-                for offset in range(1, 4):
-                    if c + offset < ncols:
-                        v = ws.cell_value(r, c + offset)
-                        if v != "" and str(v).strip() not in ("0", "0.0"):
-                            total = format_currency_val(v)
-                            break
-            elif val_clean == "desconto:":
-                for offset in range(1, 4):
-                    if c + offset < ncols:
-                        v = ws.cell_value(r, c + offset)
-                        if v != "" and str(v).strip() not in ("0", "0.0"):
-                            discount = format_currency_val(v)
-                            break
-
-    first_sec_row = pecas_row_idx if pecas_row_idx != -1 else servico_row_idx
-    if first_sec_row != -1:
-        for r in range(0, first_sec_row):
-            for c in range(ncols):
-                v = str(ws.cell_value(r, c) or "").strip()
-                if v and remove_accents(v).lower() not in ("pecas", "quant.", "valor uni.", "valor tot."):
-                    title_notes.append(v)
-
-        items = []
-        current_section = "Peças" if pecas_row_idx != -1 else "Serviço"
-        end_r = totais_row_idx if totais_row_idx != -1 else nrows
-        for r in range(first_sec_row + 1, end_r):
-            if r == servico_row_idx:
-                current_section = "Serviço"
-                continue
-            if r == totais_row_idx:
-                break
-
-            desc_raw = ws.cell_value(r, 0)
-            desc_val = str(desc_raw or "").strip()
-            if ws.cell_type(r, 0) == xlrd.XL_CELL_DATE:
-                desc_val = format_date_val(desc_raw, wb.datemode)
-
-            row_color = None
-            note_0 = ws.cell_note_map.get((r, 0))
-            row_comment = note_0.text.strip() if note_0 else ""
-            q_val = ""
-            u_val = ""
-            t_val = ""
-            t_raw = 0.0
-
-            for c in range(ncols):
-                c_color = get_xls_color(wb, ws, r, c)
-                if c_color and not row_color:
-                    row_color = c_color
-                n = ws.cell_note_map.get((r, c))
-                if n and not row_comment:
-                    row_comment = n.text.strip()
-                if c == 6 and ws.cell_value(r, c) != "":
-                    q_val = format_number_val(ws.cell_value(r, c))
-                elif c == 7 and ws.cell_value(r, c) != "":
-                    u_val = format_currency_val(ws.cell_value(r, c))
-                elif c == 8 and ws.cell_value(r, c) != "":
-                    t_raw = parse_currency_float(ws.cell_value(r, c))
-                    t_val = format_currency_val(ws.cell_value(r, c))
-
-            if not desc_val and not row_comment:
-                if servico_row_idx != -1 and r == servico_row_idx - 1 and t_raw > 0 and not total_pecas:
-                    total_pecas = t_val
-                elif totais_row_idx != -1 and r in (totais_row_idx - 1, totais_row_idx - 2) and current_section == "Serviço" and t_raw > 0 and not total_servicos:
-                    total_servicos = t_val
-                continue
-            if desc_val.lower() in ("quant.", "valor uni.", "valor tot.", "subtotal:", "total:", "desconto:"):
-                continue
-
-            items.append({
-                "section": current_section,
-                "row_index": r + 1,
-                "description": desc_val,
-                "quantity": q_val if q_val not in ("0", "0,00") else "",
-                "unit_price": u_val if u_val not in ("R$ 0,00", "0") else "",
-                "total_price": t_val if t_val not in ("R$ 0,00", "0") else "",
-                "color": row_color,
-                "text_color": get_contrast_text_color(row_color),
-                "comment": row_comment
-            })
-
-        if not items and not title_notes and subtotal in ("", "R$ 0,00") and total in ("", "R$ 0,00"):
-            return None
-
-        pecas_items = [i for i in items if i.get("section") != "Serviço"]
-        servicos_items = [i for i in items if i.get("section") == "Serviço"]
-        if not total_pecas:
-            s_p = sum(parse_currency_float(i.get("total_price")) for i in pecas_items)
-            if s_p > 0:
-                total_pecas = format_currency_val(s_p)
-        if not total_servicos:
-            s_s = sum(parse_currency_float(i.get("total_price")) for i in servicos_items)
-            if s_s > 0:
-                total_servicos = format_currency_val(s_s)
-
-        return {
-            "sheet_name": sheet_name,
-            "title": " • ".join(title_notes),
-            "items": items,
-            "pecas_items": pecas_items,
-            "servicos_items": servicos_items,
-            "total_pecas": total_pecas,
-            "total_servicos": total_servicos,
-            "grid_rows": [],
-            "subtotal": subtotal if subtotal != "R$ 0,00" else "",
-            "discount": discount if discount != "R$ 0,00" else "",
-            "total": total if total != "R$ 0,00" else ""
-        }
-    else:
-        grid_rows = []
-        for r in range(nrows):
-            row_cells = []
-            has_text = False
-            for c in range(ncols):
-                v = ws.cell_value(r, c)
-                s = str(v).strip() if v is not None else ""
-                if s and s not in ("0", "0.0"):
-                    has_text = True
-                row_cells.append(s)
-            if has_text:
-                while row_cells and not row_cells[-1]:
-                    row_cells.pop()
-                while row_cells and not row_cells[0]:
-                    row_cells.pop(0)
-                if row_cells:
-                    grid_rows.append(row_cells)
-        if not grid_rows:
-            return None
-        return {
-            "sheet_name": sheet_name,
-            "title": "",
-            "items": [],
-            "pecas_items": [],
-            "servicos_items": [],
-            "total_pecas": "",
-            "total_servicos": "",
-            "grid_rows": grid_rows,
-            "subtotal": "",
-            "discount": "",
-            "total": ""
-        }
 
 def parse_xls(filepath):
-    filename = os.path.basename(filepath)
-    meta_fn = parse_filename(filename)
-    
     wb = xlrd.open_workbook(filepath, formatting_info=True)
-    all_sheet_names = wb.sheet_names()
-    sheet_idx = 0
-    ws = wb.sheet_by_index(sheet_idx)
-    sheet_name = ws.name
-    
-    client_name = ""
-    phone = ""
-    tel_res = ""
-    tel_com = ""
-    cpf = ""
-    rg = ""
-    email = ""
-    address = ""
-    address_num = ""
-    address_compl = ""
-    neighborhood = ""
-    city = ""
-    cep = ""
-
-    car_brand = ""
-    car_model = ""
-    car_year = ""
-    car_plate = ""
-    car_color = ""
-    car_fuel = ""
-    car_chassis = ""
-    
-    entry_date = ""
-    entry_time = ""
-    exit_date = ""
-    exit_time = ""
-    odometer = ""
-    complaint = ""
-    payment_method = ""
-    
-    complaint_comment = ""
-    model_comment = ""
-    plate_comment = ""
-    
-    subtotal = ""
-    discount = ""
-    total = ""
-    total_pecas = ""
-    total_servicos = ""
-    
-    rows_data = []
-    
-    pecas_row_idx = -1
-    servico_row_idx = -1
-    totais_row_idx = -1
-    
-    nrows = min(ws.nrows, 200)
-    ncols = min(ws.ncols, 15)
-    
-    for r in range(nrows):
-        for c in range(ncols):
-            val = str(ws.cell_value(r, c) or '').strip()
-            val_clean = remove_accents(val).lower()
-            
-            note_obj = ws.cell_note_map.get((r, c))
-            cell_comment = note_obj.text.strip() if note_obj else ""
-            
-            if val_clean.startswith('nome:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    client_name = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('end.:') or val_clean.startswith('endereco:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    address = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean in ('nº:', 'no:', 'n°:', 'num:', 'numero:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1) != '':
-                    address_num = format_number_val(ws.cell_value(r, c + 1))
-            elif val_clean.startswith('compl.:') or val_clean.startswith('complemento:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1) != '':
-                    address_compl = format_number_val(ws.cell_value(r, c + 1))
-            elif val_clean.startswith('bairro:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    neighborhood = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('cidade:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    city = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('cep:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1) != '':
-                    cep = format_number_val(ws.cell_value(r, c + 1))
-            elif 'tel. res' in val_clean:
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    tel_res = format_number_val(ws.cell_value(r, c + 1))
-            elif 'tel. com' in val_clean:
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    tel_com = format_number_val(ws.cell_value(r, c + 1))
-            elif 'celular:' in val_clean:
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    phone = format_number_val(ws.cell_value(r, c + 1))
-            elif val_clean.startswith('cpf:') or val_clean.startswith('cnpj:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1) != '':
-                    cpf = format_number_val(ws.cell_value(r, c + 1))
-            elif val_clean.startswith('rg:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1) != '':
-                    rg = format_number_val(ws.cell_value(r, c + 1))
-            elif val_clean.startswith('email:') or val_clean.startswith('e-mail:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    email = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('marca:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_brand = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('modelo:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_model = str(ws.cell_value(r, c + 1)).strip()
-                if c + 1 < ncols:
-                    n = ws.cell_note_map.get((r, c + 1))
-                    if n:
-                        model_comment = n.text.strip()
-            elif val_clean.startswith('ano:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_year = format_number_val(ws.cell_value(r, c + 1))
-            elif val_clean.startswith('placa:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_plate = str(ws.cell_value(r, c + 1)).strip()
-                if c + 1 < ncols:
-                    n = ws.cell_note_map.get((r, c + 1))
-                    if n:
-                        plate_comment = n.text.strip()
-            elif val_clean.startswith('cor:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_color = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('combust.'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_fuel = str(ws.cell_value(r, c + 1)).strip()
-            elif val_clean.startswith('chassi:'):
-                if c + 1 < ncols and ws.cell_value(r, c + 1):
-                    car_chassis = str(ws.cell_value(r, c + 1)).strip()
-            elif 'data de entrada:' in val_clean or 'data de entrada' in val_clean:
-                for offset in (1, 2):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '':
-                        entry_date = format_date_val(ws.cell_value(r, c + offset), wb.datemode)
-                        break
-                for offset_h in range(2, 6):
-                    if c + offset_h + 1 < ncols:
-                        h_lbl = remove_accents(str(ws.cell_value(r, c + offset_h) or '')).lower().strip()
-                        if h_lbl.startswith('hora:'):
-                            h_val = ws.cell_value(r, c + offset_h + 1)
-                            if h_val != '':
-                                entry_time = format_time_val(h_val, wb.datemode)
-                            break
-            elif 'data de saida:' in val_clean or 'data de saida' in val_clean:
-                for offset in (1, 2):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '':
-                        exit_date = format_date_val(ws.cell_value(r, c + offset), wb.datemode)
-                        break
-                for offset_h in range(2, 6):
-                    if c + offset_h + 1 < ncols:
-                        h_lbl = remove_accents(str(ws.cell_value(r, c + offset_h) or '')).lower().strip()
-                        if h_lbl.startswith('hora:'):
-                            h_val = ws.cell_value(r, c + offset_h + 1)
-                            if h_val != '':
-                                exit_time = format_time_val(h_val, wb.datemode)
-                            break
-            elif 'hodometro:' in val_clean or 'odometro:' in val_clean:
-                for offset in range(1, 4):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '' and not odometer:
-                        odometer = format_number_val(ws.cell_value(r, c + offset))
-                        break
-            elif 'forma de pagamento:' in val_clean:
-                for offset in range(1, 5):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '':
-                        payment_method = str(ws.cell_value(r, c + offset)).strip()
-                        break
-            elif is_pecas_header(val_clean) and pecas_row_idx == -1 and r > 18:
-                pecas_row_idx = r
-            elif is_servico_header(val_clean) and servico_row_idx == -1 and r > 18:
-                servico_row_idx = r
-            elif 'subtotal:' in val_clean and totais_row_idx == -1 and r > 24:
-                totais_row_idx = r
-                for offset in range(1, 4):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '':
-                        v = ws.cell_value(r, c + offset)
-                        if not subtotal:
-                            subtotal = format_currency_val(v)
-                        elif c + offset == 8 and parse_currency_float(v) > 0:
-                            total_servicos = format_currency_val(v)
-                if not total_servicos and ncols >= 9:
-                    v9 = ws.cell_value(r, 8)
-                    if v9 != '' and parse_currency_float(v9) > 0 and c + 1 != 8:
-                        total_servicos = format_currency_val(v9)
-            elif val_clean == 'total:' and r > 24:
-                for offset in range(1, 4):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '':
-                        total = format_currency_val(ws.cell_value(r, c + offset))
-                        break
-            elif val_clean == 'desconto:' and r > 24:
-                for offset in range(1, 4):
-                    if c + offset < ncols and ws.cell_value(r, c + offset) != '':
-                        discount = format_currency_val(ws.cell_value(r, c + offset))
-                        break
-
-    if servico_row_idx == -1 and pecas_row_idx == 27 and totais_row_idx == 50:
-        servico_row_idx = 44
-
-    for r in range(19, min(pecas_row_idx if pecas_row_idx != -1 else 28, nrows)):
-        val = str(ws.cell_value(r, 0) or '').strip()
-        val_clean = remove_accents(val).lower()
-        if val and not any(k in val_clean for k in ['ordem de servico', 'data de entrada', 'data de saida', 'hora:']):
-            complaint = val
-            note_obj = ws.cell_note_map.get((r, 0))
-            if note_obj:
-                complaint_comment = note_obj.text.strip()
-            break
-
-    start_r = pecas_row_idx + 1 if pecas_row_idx != -1 else 27
-    end_r = totais_row_idx if totais_row_idx != -1 else nrows
-    
-    current_section = "Peças"
-    
-    for r in range(start_r, end_r):
-        if r == servico_row_idx:
-            current_section = "Serviço"
-            continue
-        if r == totais_row_idx:
-            break
-            
-        desc_raw = ws.cell_value(r, 0)
-        desc_val = str(desc_raw or '').strip()
-        
-        if ws.cell_type(r, 0) == xlrd.XL_CELL_DATE:
-            desc_val = format_date_val(desc_raw, wb.datemode)
-        elif isinstance(desc_raw, (int, float)) and 20000 < desc_raw < 70000:
-            desc_val = format_date_val(desc_raw, wb.datemode)
-            
-        row_color = None
-        row_comment = ""
-        
-        note_0 = ws.cell_note_map.get((r, 0))
-        if note_0:
-            row_comment = note_0.text.strip()
-            
-        q_val = ""
-        u_val = ""
-        t_val = ""
-        t_raw = 0.0
-        
-        for c in range(ncols):
-            c_color = get_xls_color(wb, ws, r, c)
-            if c_color and not row_color:
-                row_color = c_color
-                
-            n = ws.cell_note_map.get((r, c))
-            if n and not row_comment:
-                row_comment = n.text.strip()
-                
-            if c == 6 and ws.cell_value(r, c) != '':
-                q_val = format_number_val(ws.cell_value(r, c))
-            elif c == 7 and ws.cell_value(r, c) != '':
-                u_val = format_currency_val(ws.cell_value(r, c))
-            elif c == 8 and ws.cell_value(r, c) != '':
-                t_raw = parse_currency_float(ws.cell_value(r, c))
-                t_val = format_currency_val(ws.cell_value(r, c))
-
-        if not desc_val and not row_comment:
-            if servico_row_idx != -1 and r == servico_row_idx - 1 and t_raw > 0 and not total_pecas:
-                total_pecas = t_val
-            elif totais_row_idx != -1 and r in (totais_row_idx - 1, totais_row_idx - 2) and current_section == "Serviço" and t_raw > 0 and not total_servicos:
-                total_servicos = t_val
-            continue
-
-        if desc_val.lower() in ("quant.", "valor uni.", "valor tot.", "subtotal:", "total:", "desconto:"):
-            continue
-
-        rows_data.append({
-            "section": current_section,
-            "row_index": r + 1,
-            "description": desc_val,
-            "quantity": q_val,
-            "unit_price": u_val,
-            "total_price": t_val,
-            "color": row_color,
-            "text_color": get_contrast_text_color(row_color),
-            "comment": row_comment
-        })
-
-    pecas_items = [i for i in rows_data if i.get("section") != "Serviço"]
-    servicos_items = [i for i in rows_data if i.get("section") == "Serviço"]
-
-    s_pecas = sum(parse_currency_float(i.get("total_price")) for i in pecas_items)
-    s_serv = sum(parse_currency_float(i.get("total_price")) for i in servicos_items)
-    if not total_pecas and s_pecas > 0:
-        total_pecas = format_currency_val(s_pecas)
-    if not total_servicos and s_serv > 0:
-        total_servicos = format_currency_val(s_serv)
-    if not subtotal and (s_pecas + s_serv) > 0:
-        subtotal = format_currency_val(s_pecas + s_serv)
-    if not total and (s_pecas + s_serv) > 0:
-        disc_f = parse_currency_float(discount)
-        total = format_currency_val(max(0.0, s_pecas + s_serv - disc_f))
-
-    extra_sheets_data = []
-    for sec_idx in range(1, len(all_sheet_names)):
-        try:
-            sec_ws = wb.sheet_by_index(sec_idx)
-            sec_parsed = parse_secondary_xls_sheet(wb, sec_ws, sec_ws.name)
-            if sec_parsed:
-                extra_sheets_data.append(sec_parsed)
-        except Exception:
-            pass
-
-    final_plate = car_plate or meta_fn.get("plate", "")
-    final_owner = client_name or meta_fn.get("owner", "")
-    final_model = car_model or meta_fn.get("model", "")
-    final_color = car_color or meta_fn.get("color", "")
-    final_visit = meta_fn.get("visit_num", "")
-
-    return {
-        "parser_version": PARSER_VERSION,
-        "file_path": filepath,
-        "file_name": filename,
-        "file_size": os.path.getsize(filepath),
-        "file_mtime": os.path.getmtime(filepath),
-        "format": "xls",
-        "sheets": all_sheet_names,
-        "active_sheet": sheet_name,
-        "extra_sheets_data": extra_sheets_data,
-        "plate": final_plate,
-        "plate_clean": clean_plate(final_plate),
-        "plate_display": format_plate_display(final_plate),
-        "plate_comment": plate_comment,
-        "client_name": final_owner,
-        "phone": phone or tel_res or tel_com,
-        "tel_res": tel_res,
-        "tel_com": tel_com,
-        "cpf": cpf,
-        "rg": rg,
-        "email": email,
-        "address": address,
-        "address_num": address_num,
-        "address_compl": address_compl,
-        "neighborhood": neighborhood,
-        "city": city,
-        "cep": cep,
-        "car_brand": car_brand,
-        "car_model": final_model,
-        "model_comment": model_comment,
-        "car_year": car_year,
-        "car_color": final_color,
-        "car_fuel": car_fuel,
-        "car_chassis": car_chassis,
-        "visit_num": final_visit,
-        "entry_date": entry_date,
-        "entry_time": entry_time,
-        "exit_date": exit_date,
-        "exit_time": exit_time,
-        "odometer": odometer,
-        "complaint": complaint,
-        "complaint_comment": complaint_comment,
-        "payment_method": payment_method,
-        "items": rows_data,
-        "pecas_items": pecas_items,
-        "servicos_items": servicos_items,
-        "total_pecas": total_pecas,
-        "total_servicos": total_servicos,
-        "subtotal": subtotal,
-        "discount": discount,
-        "total": total
-    }
-
-
+    names = wb.sheet_names()
+    return _parse_workbook(filepath, "xls", names, names[0], lambda name: _XlsSheet(wb, wb.sheet_by_name(name)))

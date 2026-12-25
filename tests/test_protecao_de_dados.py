@@ -211,5 +211,38 @@ class TestTotaisDasMetricas(unittest.TestCase):
         ]), 29.0)
 
 
+class TestLeituraDaFicha(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def ficha(self, *abas):
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+        for nome in abas:
+            ws = wb.create_sheet(nome)
+            ws["A1"] = "Observação " + nome
+            if nome == "Plan1":
+                ws["A7"], ws["B7"] = "Nome:", "Cliente Teste"
+                ws["A28"], ws["A29"], ws["G29"], ws["H29"] = "Peças", "Filtro", 2, 10.5
+        path = os.path.join(self.tmp.name, "TST1A23 - 1 - Cliente Teste - Gol - Azul.xlsx")
+        wb.save(path)
+        return path
+
+    def test_abas_extras_quando_a_ficha_nao_e_a_primeira(self):
+        d = parser.parse_file(self.ficha("Notas", "Plan1", "Fotos"))
+        self.assertEqual(d["active_sheet"], "Plan1")
+        self.assertEqual([a["sheet_name"] for a in d["extra_sheets_data"]], ["Notas", "Fotos"])
+        self.assertEqual(d["pecas_items"][0]["total_price"], "R$ 21,00")
+
+    def test_aba_extra_com_erro_nao_derruba_a_ficha_e_vai_para_o_log(self):
+        path = self.ficha("Plan1", "Notas")
+        with mock.patch.object(parser, "_parse_extra_sheet", side_effect=RuntimeError("falha")), \
+                self.assertLogs("mecatronicar.parser", "ERROR"):
+            d = parser.parse_file(path)
+        self.assertEqual(d["client_name"], "Cliente Teste")
+        self.assertEqual(d["extra_sheets_data"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
