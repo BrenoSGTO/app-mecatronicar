@@ -198,7 +198,3 @@ export function confirmDialog({ title = 'Confirmar', message = '', confirmLabel 
     });
 }
 
-/** Fecha todos os modais abertos (ex.: ao trocar de tela). */
-export function closeAllModals() {
-    [...stack].reverse().forEach((m) => m.close());
-}

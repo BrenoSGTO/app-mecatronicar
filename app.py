@@ -4,7 +4,6 @@ MecatroniCar - Aplicativo de Histórico de Veículos e Serviços
 Inicia o servidor local e abre a janela do aplicativo no Windows com identidade própria na Barra de Tarefas.
 """
 import os
-import sys
 import time
 import uuid
 import ctypes
@@ -13,15 +12,13 @@ import subprocess
 import webbrowser
 import threading
 import urllib.request
-from server import app, BASE_DIR, get_local_ip
+from server import BASE_DIR, get_local_ip
 import server
-import config
 import cache
 
 PORT = 54321
 URL = f"http://127.0.0.1:{PORT}"
 APP_USER_MODEL_ID = "MecatroniCar.Oficina.App.1"
-WINDOW_TITLE_MATCH = "MecatroniCar - Histórico de Veículos e Serviços"
 
 class PROPERTYKEY(ctypes.Structure):
     _fields_ = [("fmtid", ctypes.c_byte * 16), ("pid", wintypes.DWORD)]

@@ -3,7 +3,6 @@
 Cria um atalho do MecatroniCar na Área de Trabalho do Windows com o ícone oficial da oficina.
 """
 import os
-import sys
 import subprocess
 
 def create_desktop_shortcut():

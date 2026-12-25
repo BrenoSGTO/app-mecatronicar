@@ -10,6 +10,7 @@ venv/
 *.db
 oficina_cache.db
 config.json
+config.json.invalido
 
 # Artefatos de build/release (gerados por scripts/build_release.ps1)
 *.zip

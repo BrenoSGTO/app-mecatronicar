@@ -13,7 +13,7 @@ import os
 import json
 import datetime
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
 log = logging.getLogger("mecatronicar.calendar_sync")
 

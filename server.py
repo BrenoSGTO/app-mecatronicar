@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import os
-import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog
@@ -64,7 +63,7 @@ def configure_logging(log_dir=LOG_DIR, level=logging.INFO):
             with open(ignore_file, "w", encoding="utf-8") as f:
                 f.write("*\n")
         except OSError:
-            pass
+            pass  # só evita que os logs apareçam no Git
     fmt = logging.Formatter("%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s")
     fh = logging.handlers.RotatingFileHandler(
         os.path.join(log_dir, "mecatronicar.log"), maxBytes=1_000_000, backupCount=5, encoding="utf-8"
@@ -650,11 +649,17 @@ def save_order_endpoint():
         return jsonify({"success": False, "error": "Planilha da OS a editar não encontrada na pasta de planilhas."}), 400
 
     try:
-        res = excel_writer.save_order_to_excel(order_data, folder_path=folder, existing_filepath=existing_file_path, db_path=db_path)
+        # auto_index=False: a indexação é feita logo abaixo (lê a planilha uma vez só).
+        res = excel_writer.save_order_to_excel(order_data, folder_path=folder, existing_filepath=existing_file_path, db_path=db_path, auto_index=False)
         file_path = res.get("file_path")
         file_name = res.get("file_name") or res.get("filename")
 
-        parsed = cache.index_single_file(file_path, db_path, old_fpath=existing_file_path)
+        try:
+            parsed = cache.index_single_file(file_path, db_path, old_fpath=existing_file_path)
+        except Exception:
+            # A planilha já está no disco: dizer que falhou faria a OS ser refeita.
+            log.exception("OS salva, mas não indexada (a próxima varredura indexa): %s", file_path)
+            parsed = None
         stats = cache.get_stats(db_path)
         cotacao_saved = True
         if cotacao is not None:
@@ -674,7 +679,8 @@ def save_order_endpoint():
             "visit_num": parsed.get("visit_num", "") if parsed else (res.get("visit_num") or "1"),
             "details": parsed,
             "stats": stats,
-            "cotacao_saved": cotacao_saved
+            "cotacao_saved": cotacao_saved,
+            "patio_saved": res.get("patio_saved", True)
         }), 200
     except ValueError as ve:
         log.info("OS recusada: %s", ve)
@@ -880,11 +886,13 @@ def apply_update_endpoint():
         
     try:
         # Run in thread so response can be sent to browser
-        threading.Thread(
-            target=updater.apply_update_process,
-            args=(download_url, BASE_DIR),
-            daemon=True
-        ).start()
+        def _apply():
+            try:
+                updater.apply_update_process(download_url, BASE_DIR)
+            except Exception:
+                log.exception("A atualização falhou; a versão atual continua instalada")
+
+        threading.Thread(target=_apply, daemon=True).start()
         return jsonify({"success": True, "message": "Atualização iniciada com sucesso. O sistema irá reiniciar automaticamente."})
     except Exception as e:
         log.exception("Falha ao iniciar a atualização")
@@ -902,11 +910,18 @@ def _known_patio_status(status):
     return norm in known or status.strip() in known
 
 
+def _is_demo_mode(db_path):
+    """Instalação nova, sem pasta de planilhas nem nada indexado: mostra dados de demonstração."""
+    if config.load_config(BASE_DIR).get("spreadsheet_folder"):
+        return False
+    return cache.get_stats(db_path)["total_files"] == 0
+
+
 @app.route("/api/patio", methods=["GET"])
 def get_patio_endpoint():
     db_path = cache.get_db_path(BASE_DIR)
     all_patio = cache.list_patio_status(db_path=db_path)
-    if len(all_patio) < 3:
+    if len(all_patio) < 3 and _is_demo_mode(db_path):
         cache.seed_sample_patio_if_empty(db_path=db_path)
         all_patio = None
     summary = cache.get_patio_summary(db_path, cars=all_patio)
@@ -1225,7 +1240,8 @@ def gcal_sync_endpoint():
 @app.route("/api/agenda", methods=["GET"])
 def get_agenda_endpoint():
     db_path = cache.get_db_path(BASE_DIR)
-    cache.seed_sample_agenda_if_empty(db_path=db_path)
+    if _is_demo_mode(db_path):
+        cache.seed_sample_agenda_if_empty(db_path=db_path)
     status = request.args.get("status")
     start_date = request.args.get("start_date")
     events = cache.list_agenda_events(start_date=start_date, status=status, db_path=db_path)

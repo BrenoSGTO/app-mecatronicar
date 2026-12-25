@@ -4,15 +4,12 @@ MecatroniCar - Interface Gráfica Nativa Desktop (CustomTkinter)
 Uma opção 100% nativa em Python caso prefira não utilizar o navegador.
 """
 import os
-import sys
 import threading
-import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 import config
 import cache
-import parser
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 

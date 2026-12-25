@@ -63,13 +63,6 @@ function displayDate(value) {
     return /^\d{4}-\d{2}-\d{2}/.test(String(value)) ? isoToBr(value) : String(value);
 }
 
-/** "11/11/2026" -> "2026-11-11" (valor de <input type="date">); sem data = hoje. */
-function toDateInput(value) {
-    const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(value || '').trim());
-    if (m) return `${m[3]}-${m[2]}-${m[1]}`;
-    return /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? value : todayIso();
-}
-
 /** Problemas que a secretária precisa resolver antes de emitir (fila e modal usam a mesma regra). */
 function cpfProblem(cpf) {
     const n = digits(cpf).length;

@@ -10,7 +10,6 @@ têm os modelos somados.
 Uso: python scripts/vehicle_brands.py [--force]   (baixa os logos que faltam em static/brands/;
      com Pillow instalado, corta e reduz cada PNG para 256 px)
 """
-import json
 import os
 import sys
 import urllib.request
