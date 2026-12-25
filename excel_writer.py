@@ -6,19 +6,27 @@ com preservação de fórmulas Excel (=G*H, =SUM), cabeçalhos, larguras de colu
 mesclagens e comentários do scanner automotivo.
 """
 
+import io
 import os
 import re
 import datetime
+import logging
 import sqlite3
+import threading
+import uuid
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.comments import Comment
 from openpyxl.cell.cell import MergedCell
 import openpyxl.worksheet._writer as openpyxl_ws_writer
 import openpyxl.cell._writer as openpyxl_cell_writer
+from openpyxl.utils.datetime import to_excel
 
 import parser
 import config
+from parser import parse_currency_float as _parse_currency_float
+
+log = logging.getLogger("mecatronicar.excel_writer")
 
 # ==========================================
 # CONSTANTES DE LAYOUT & ESTILOS LEGADOS
@@ -120,7 +128,6 @@ SIDE_SLANT = Side(style='slantDashDot')
 SIDE_DOUBLE = Side(style='double')
 SIDE_THIN = Side(style='thin')
 
-BORDER_DOUBLE_BOTTOM = Border(bottom=SIDE_DOUBLE)
 BORDER_THIN_ALL = Border(left=SIDE_THIN, right=SIDE_THIN, top=SIDE_THIN, bottom=SIDE_THIN)
 
 # Formatos numéricos
@@ -204,83 +211,26 @@ def get_next_visit_number(plate, folder_path=None, db_path=None):
                     meta = parser.parse_filename(fn)
                     if meta.get("visit_num") and meta["visit_num"].isdigit():
                         max_visit = max(max_visit, int(meta["visit_num"]))
-        except Exception:
-            pass
+        except sqlite3.Error as e:
+            log.warning("Próxima visita: índice indisponível, usando só os arquivos da pasta: %s", e)
 
     # Se uma pasta foi fornecida ou configurada, confere também arquivos físicos
     target_folder = folder_path
     if not target_folder:
-        try:
-            cfg = config.load_config()
-            target_folder = cfg.get("spreadsheet_folder", "")
-        except Exception:
-            pass
+        target_folder = config.load_config().get("spreadsheet_folder", "")
             
     if target_folder and os.path.isdir(target_folder):
-        try:
-            for root, _, files in os.walk(target_folder):
-                for f in files:
-                    if f.startswith("~$"):
-                        continue
-                    if f.lower().endswith(('.xlsx', '.xls')):
-                        meta = parser.parse_filename(f)
-                        if meta.get("plate") and parser.clean_plate(meta["plate"]) == cleaned_plate:
-                            if meta.get("visit_num") and meta["visit_num"].isdigit():
-                                max_visit = max(max_visit, int(meta["visit_num"]))
-        except Exception:
-            pass
+        for _, _, files in os.walk(target_folder, onerror=lambda e: log.warning("Próxima visita: pasta ilegível: %s", e)):
+            for f in files:
+                if f.startswith("~$"):
+                    continue
+                if f.lower().endswith(('.xlsx', '.xls')):
+                    meta = parser.parse_filename(f)
+                    if meta.get("plate") and parser.clean_plate(meta["plate"]) == cleaned_plate:
+                        if meta.get("visit_num") and meta["visit_num"].isdigit():
+                            max_visit = max(max_visit, int(meta["visit_num"]))
 
     return max_visit + 1
-
-def get_previous_vehicle_data(plate, folder_path=None, db_path=None):
-    """
-    Recupera os dados cadastrais da última visita de um veículo para auto-completar a nova OS:
-    Nome, CPF, RG, Endereço, Telefones, Marca, Modelo, Ano, Cor, Combustível, Chassi, etc.
-    """
-    cleaned_plate = parser.clean_plate(plate)
-    if not cleaned_plate:
-        return None
-        
-    import cache
-    db_file = db_path or cache.get_db_path()
-    history = cache.get_car_history(cleaned_plate, db_file)
-    
-    if not history:
-        return None
-        
-    latest = history[0]
-    details = latest.get("details") or {}
-    
-    return {
-        "client_name": details.get("client_name") or latest.get("client_name", ""),
-        "cpf": details.get("cpf") or "",
-        "rg": details.get("rg") or "",
-        "address": details.get("address") or "",
-        "address_num": details.get("address_num") or "",
-        "address_compl": details.get("address_compl") or "",
-        "neighborhood": details.get("neighborhood") or "",
-        "city": details.get("city") or "",
-        "cep": details.get("cep") or "",
-        "phone": details.get("phone") or "",
-        "tel_res": details.get("tel_res") or "",
-        "tel_com": details.get("tel_com") or "",
-        "email": details.get("email") or "",
-        
-        "car_brand": details.get("car_brand") or "",
-        "car_model": details.get("car_model") or latest.get("car_model", ""),
-        "model_comment": details.get("model_comment") or "",
-        "car_year": details.get("car_year") or latest.get("car_year", ""),
-        "car_plate": details.get("plate") or latest.get("plate", ""),
-        "plate_comment": details.get("plate_comment") or "",
-        "car_color": details.get("car_color") or latest.get("car_color", ""),
-        "car_fuel": details.get("car_fuel") or "",
-        "car_chassis": details.get("car_chassis") or "",
-        
-        "last_visit_num": latest.get("visit_num", ""),
-        "next_visit_num": get_next_visit_number(plate, folder_path, db_path),
-        "last_entry_date": latest.get("entry_date", ""),
-        "last_odometer": latest.get("odometer", "")
-    }
 
 # ==========================================
 # APLICAÇÃO DE BORDAS E FORMATAÇÃO
@@ -667,21 +617,6 @@ def build_legacy_template(wb=None):
 # PREENCHIMENTO DE DADOS DA OS
 # ==========================================
 
-def _parse_currency_float(val):
-    if val is None or val == "":
-        return 0.0
-    if isinstance(val, (int, float)):
-        return float(val)
-    try:
-        s = str(val).replace("R$", "").strip()
-        if "," in s and "." in s:
-            s = s.replace(".", "").replace(",", ".")
-        elif "," in s:
-            s = s.replace(",", ".")
-        return float(s)
-    except Exception:
-        return 0.0
-
 def _parse_date_obj(val):
     if not val:
         return None
@@ -694,8 +629,8 @@ def _parse_date_obj(val):
             if y < 100:
                 y += 2000
             return datetime.datetime(y, mo, d, 0, 0)
-    except Exception:
-        pass
+    except ValueError:
+        pass  # data impossível (ex.: 31/02): grava o texto como foi digitado
     return str(val)
 
 def _parse_time_obj(val):
@@ -708,8 +643,8 @@ def _parse_time_obj(val):
         if m:
             h, mi = [int(x) for x in m.groups()]
             return datetime.time(h, mi)
-    except Exception:
-        pass
+    except ValueError:
+        pass  # hora impossível (ex.: 25:00): grava o texto como foi digitado
     return str(val)
 
 def _reset_item_row(ws, r):
@@ -724,6 +659,17 @@ def _reset_item_row(ws, r):
             cell.comment = None
         if cell.fill is not None and cell.fill.fill_type:
             cell.fill = PatternFill(fill_type=None)
+
+
+MAX_PECAS = 14
+MAX_SERVICOS = 4
+
+
+def _check_item_limit(items, limit, label):
+    """A grade da planilha tem linhas fixas: recusa o excedente em vez de descartá-lo calado."""
+    extra = [i for i in items[limit:] if (i.get("description") or i.get("desc") or _parse_currency_float(i.get("unit_price")))]
+    if extra:
+        raise ValueError(f"A planilha comporta no máximo {limit} {label}; foram enviados {limit + len(extra)}. Nada foi gravado.")
 
 
 def populate_workbook(wb, data):
@@ -831,16 +777,21 @@ def populate_workbook(wb, data):
         pecas = pecas or []
         servicos = servicos or []
 
+    _check_item_limit(pecas, MAX_PECAS, "peças")
+    _check_item_limit(servicos, MAX_SERVICOS, "serviços")
+
     # Peças: Linhas 30..43 (Máximo 14 itens na grade legada)
     sum_pecas = 0.0
-    for idx in range(14):
+    for idx in range(MAX_PECAS):
         r = 30 + idx
         _reset_item_row(ws, r)
         if idx < len(pecas):
             item = pecas[idx]
             desc = str(item.get("description") or item.get("desc", "")).strip()
             qty_raw = item.get("quantity") if "quantity" in item else item.get("qty")
-            qty = float(qty_raw) if qty_raw not in (None, "") and _parse_currency_float(qty_raw) > 0 else (1.0 if desc else None)
+            qty = _parse_currency_float(qty_raw)
+            if qty <= 0:
+                qty = 1.0 if desc else None
             unit_price = _parse_currency_float(item.get("unit_price"))
             
             ws.cell(r, 1).value = desc
@@ -871,14 +822,16 @@ def populate_workbook(wb, data):
 
     # Serviços: Linhas 47..50 (Máximo 4 itens na grade legada)
     sum_servicos = 0.0
-    for idx in range(4):
+    for idx in range(MAX_SERVICOS):
         r = 47 + idx
         _reset_item_row(ws, r)
         if idx < len(servicos):
             item = servicos[idx]
             desc = str(item.get("description") or item.get("desc", "")).strip()
             qty_raw = item.get("quantity") if "quantity" in item else item.get("qty")
-            qty = float(qty_raw) if qty_raw not in (None, "") and _parse_currency_float(qty_raw) > 0 else (1.0 if desc and item.get("unit_price") else None)
+            qty = _parse_currency_float(qty_raw)
+            if qty <= 0:
+                qty = 1.0 if desc and item.get("unit_price") else None
             unit_price = _parse_currency_float(item.get("unit_price"))
             
             ws.cell(r, 1).value = desc
@@ -934,37 +887,93 @@ def populate_workbook(wb, data):
 # SALVAMENTO COM PRESERVAÇÃO DE VALORES CACHEADOS
 # ==========================================
 
-def save_workbook_with_cached_formulas(wb, filepath, cached_map=None):
+# A injeção troca uma função interna do openpyxl, que vale para o processo todo. Sem o
+# lock, duas gravações simultâneas trocavam os valores entre si e a função podia ficar
+# trocada para sempre.
+_save_lock = threading.Lock()
+
+
+def _cached_formula_values(filepath, skip_sheet):
+    """
+    {(aba, célula): valor} das fórmulas das outras abas de um .xlsx existente. O openpyxl
+    descarta esses valores ao regravar, e a aba apareceria vazia no app até alguém
+    abrir e salvar a planilha no Excel.
+    """
+    values = {}
+    wb = openpyxl.load_workbook(filepath, data_only=True)
+    for ws in wb.worksheets:
+        if ws.title == skip_sheet:
+            continue
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.value is not None:
+                    values[(ws.title, cell.coordinate)] = cell.value
+    return values
+
+
+def _formula_result(value, epoch):
+    """(tipo, texto) de um resultado de fórmula no XML; tipo None = número."""
+    if isinstance(value, bool):
+        return "b", "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return None, openpyxl_cell_writer.safe_string(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time, datetime.timedelta)):
+        return None, openpyxl_cell_writer.safe_string(to_excel(value, epoch))
+    text = str(value)
+    return ("e" if text.startswith("#") else "str"), text
+
+
+def save_workbook_with_cached_formulas(wb, filepath, cached_map=None, other_sheets=None):
     """
     Salva a pasta de trabalho injetando tags <v> com o valor calculado das fórmulas.
     Isso segue estritamente a especificação OpenXML (ISO/IEC 29500) e permite que o openpyxl
     com data_only=True e o parser.py leiam os valores instantaneamente com 100% de precisão,
     sem obrigar os usuários a abrir e salvar no Excel antes.
+
+    `cached_map` vale só para a aba Plan1; `other_sheets` traz os valores das demais
+    (ver _cached_formula_values). O arquivo é gravado ao lado e trocado no fim: uma falha
+    no meio não estraga a planilha que já existia.
     """
-    if not cached_map:
-        cached_map = {}
+    values = {("Plan1", coord): v for coord, v in (cached_map or {}).items()}
+    values.update(other_sheets or {})
 
-    orig_ws_write = openpyxl_ws_writer.write_cell
+    folder = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(folder, exist_ok=True)
+    # Prefixo ~$: a varredura ignora, como faz com os arquivos temporários do Excel.
+    tmp_path = os.path.join(folder, f"~$gravando-{uuid.uuid4().hex}.xlsx")
 
-    def patched_write(xf, worksheet, cell, styled=False):
-        c_val = cached_map.get(cell.coordinate)
-        if cell.data_type == 'f' and c_val is not None:
-            value, attributes = openpyxl_cell_writer._set_attributes(cell, styled)
+    with _save_lock:
+        orig_write = openpyxl_ws_writer.write_cell
+
+        def patched_write(xf, worksheet, cell, styled=False):
+            c_val = values.get((worksheet.title, cell.coordinate)) if cell.data_type == 'f' else None
+            if c_val is None or not isinstance(cell.value, str):
+                orig_write(xf, worksheet, cell, styled)
+                return
+            formula, attributes = openpyxl_cell_writer._set_attributes(cell, styled)
+            v_type, v_text = _formula_result(c_val, worksheet.parent.epoch)
+            if v_type:
+                attributes['t'] = v_type
             with xf.element('c', attributes):
                 with xf.element('f'):
-                    xf.write(value[1:])
+                    xf.write(formula[1:])
                 with xf.element('v'):
-                    xf.write(openpyxl_cell_writer.safe_string(c_val))
-        else:
-            orig_ws_write(xf, worksheet, cell, styled)
+                    xf.write(v_text)
 
-    prev_write = openpyxl_ws_writer.write_cell
-    openpyxl_ws_writer.write_cell = patched_write
+        content = io.BytesIO()
+        openpyxl_ws_writer.write_cell = patched_write
+        try:
+            wb.save(content)
+        finally:
+            openpyxl_ws_writer.write_cell = orig_write
+
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-        wb.save(filepath)
+        with open(tmp_path, "wb") as f:
+            f.write(content.getbuffer())
+        os.replace(tmp_path, filepath)
     finally:
-        openpyxl_ws_writer.write_cell = prev_write
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
     return filepath
 
@@ -1010,12 +1019,22 @@ def save_os_spreadsheet(data, filepath=None, folder_path=None, auto_index=True, 
 
         canonical_name = generate_filename(plate, visit_num, client_name, car_model, car_color)
         target_path = os.path.join(dest_folder, canonical_name)
+        if os.path.exists(target_path):
+            # OS nova: abrir e preencher a planilha existente apagaria a visita gravada nela.
+            raise ValueError(f"Já existe uma planilha para esta visita ({canonical_name}). "
+                             "Use outro número de visita ou edite a OS existente.")
+    elif os.path.splitext(target_path)[1].lower() == ".xls":
+        raise ValueError("Planilhas antigas (.xls) não podem ser editadas pelo aplicativo. "
+                         "Abra no Excel e salve como .xlsx.")
 
     # Abre arquivo existente ou cria nova pasta de trabalho a partir do template legado
+    other_sheets = None
     if os.path.exists(target_path):
         wb = openpyxl.load_workbook(target_path, data_only=False)
         # Garante que Plan1 possua as larguras e mesclagens oficiais
         build_legacy_template(wb)
+        if len(wb.sheetnames) > 1:
+            other_sheets = _cached_formula_values(target_path, "Plan1")
     else:
         wb = build_legacy_template()
 
@@ -1023,23 +1042,18 @@ def save_os_spreadsheet(data, filepath=None, folder_path=None, auto_index=True, 
     wb, cached_map = populate_workbook(wb, data)
 
     # Salva garantindo a estrutura OpenXML com fórmulas e valores cacheados
-    save_workbook_with_cached_formulas(wb, target_path, cached_map)
+    save_workbook_with_cached_formulas(wb, target_path, cached_map, other_sheets)
 
     # Atualiza o índice do cache SQLite automaticamente, se solicitado
     index_res = None
     if auto_index:
         try:
             import cache
-            cache_file = db_path or cache.get_db_path()
-            conn = sqlite3.connect(cache_file)
-            cur = conn.cursor()
-            d_entry = {"file_path": target_path}
-            d_res, updated = cache._ensure_row_parsed(conn, cur, d_entry)
-            if updated:
-                conn.commit()
-            conn.close()
+            cache.index_single_file(target_path, db_path or cache.get_db_path())
             index_res = True
-        except Exception as e:
+        except Exception:
+            # A planilha já está gravada; a próxima varredura da pasta a indexa.
+            log.exception("OS gravada, mas não indexada: %s", target_path)
             index_res = False
 
     return {
@@ -1167,22 +1181,19 @@ def save_new_or_updated_os(payload=None, filepath=None, existing_filepath=None, 
             c_db = db_path or cache.get_db_path()
             cache.save_patio_car({
                 "plate": normalized.get("car_plate", res.get("plate")),
-                "client_name": normalized.get("client_name", ""),
-                "car_model": normalized.get("car_model", ""),
-                "car_color": normalized.get("car_color", ""),
+                "client_name": normalized.get("client_name") or None,
+                "car_model": normalized.get("car_model") or None,
+                "car_color": normalized.get("car_color") or None,
                 "status": patio_st,
-                "notes": normalized.get("complaint", ""),
+                # Sem reclamação na OS, a observação que já estava no card continua.
+                "notes": normalized.get("complaint") or None,
                 "file_path": res["file_path"]
             }, c_db)
-            cache.update_patio_status(
-                file_path=res["file_path"],
-                plate=res["plate"],
-                status=patio_st,
-                db_path=c_db
-            )
+            res["patio_saved"] = True
         except Exception:
-            pass
-            
+            log.exception("OS gravada, mas o status do pátio não: %s", res["file_path"])
+            res["patio_saved"] = False
+
     return res
 
 
